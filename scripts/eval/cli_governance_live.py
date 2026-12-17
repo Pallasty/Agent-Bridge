@@ -71,7 +71,12 @@ def build(source, target, output, env, identity, log):
                     AGENT_BRIDGE_BUILD_SHA=identity, AGENT_BRIDGE_BUILD_DESCRIBE=identity)
     # The export intentionally has no .git; don't discover an enclosing repo.
     settings['GIT_CEILING_DIRECTORIES'] = str(source.parent)
-    command = ['cargo', 'build', '--locked', '-p', 'ab-bridge', '--bin', 'agent-bridge']
+    # Shared CARGO_TARGET_DIR can retain a stale ab-store rlib across mixed
+    # test/binary builds; always rebuild store before linking the CLI binary.
+    subprocess.run(['cargo', 'clean', '-p', 'ab-store'], cwd=source, env=settings,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    command = ['cargo', 'build', '--locked', '-p', 'ab-store', '-p', 'ab-bridge',
+               '--bin', 'agent-bridge']
     with log.open('wb') as stream:
         subprocess.run(command, cwd=source, env=settings, stdout=stream,
                        stderr=subprocess.STDOUT, check=True)

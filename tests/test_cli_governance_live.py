@@ -95,7 +95,12 @@ class LiveTests(unittest.TestCase):
             with patch.object(live.subprocess, 'run') as run:
                 result = live.build(root, target, output, {}, 'source-id', root / 'build.log')
                 self.assertEqual(result['sha256'], live.digest(produced))
-                self.assertEqual(run.call_args.args[0], ['cargo', 'build', '--locked', '-p', 'ab-bridge', '--bin', 'agent-bridge'])
+                clean, build = run.call_args_list
+                self.assertEqual(clean.args[0], ['cargo', 'clean', '-p', 'ab-store'])
+                self.assertEqual(
+                    build.args[0],
+                    ['cargo', 'build', '--locked', '-p', 'ab-store', '-p', 'ab-bridge', '--bin', 'agent-bridge'],
+                )
                 self.assertEqual(run.call_args.kwargs['env']['AGENT_BRIDGE_BUILD_SHA'], 'source-id')
             produced.write_bytes(b'later build')
             self.assertEqual(output.read_bytes(), b'fresh executable')
