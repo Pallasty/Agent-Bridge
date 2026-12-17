@@ -28,7 +28,7 @@ This merges:
 }
 ```
 
-Then **Developer: Reload Window** in Cursor so `tools/list` refreshes (~98 tools as of 2026-05-25).
+Then fully quit and reopen Cursor or Grok Build so the MCP process starts again. A running session keeps the previous `agent-bridge.real` until that process exits. `tools/list` should show the `claude-standard` / `standard` profile.
 
 ## Verify
 

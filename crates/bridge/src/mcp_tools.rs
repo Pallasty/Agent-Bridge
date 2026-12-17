@@ -26566,6 +26566,204 @@ mod bootstrap_handoff_priority_tests {
             vec!["admitted", "lesson", "rejected"]
         );
     }
+
+    #[test]
+    fn cursor_kernel_keeps_only_the_exact_project_scope() {
+        let cwd = "/home/pallasting/.cursor";
+        let foreign = handoff(
+            "xieding_a49_refining_aio2_current_handoff_20261215",
+            Some("project:/Data/CascadeProjects/xieding"),
+            &["continuity_role:state", "continuity_confidence:verified"],
+        );
+        let global = handoff("global-note", None, &["continuity_role:state"]);
+        let exact = handoff(
+            "cursor-home-note",
+            Some("project:/home/pallasting/.cursor"),
+            &["continuity_role:state"],
+        );
+        let rows = vec![foreign.clone(), global.clone(), exact.clone()];
+        let (kernel, reference): (Vec<_>, Vec<_>) = rows.iter().cloned().partition(|row| {
+            scope_is_exact_project(row.scope.as_deref(), cwd)
+        });
+        assert_eq!(kernel.len(), 1);
+        assert_eq!(kernel[0].key, "cursor-home-note");
+        assert_eq!(reference.len(), 2);
+        let index = format_host_reference_index("cursor", &reference, 3).unwrap();
+        let joined = index.join("\n");
+        assert!(joined.contains("xieding_a49_refining_aio2_current_handoff_20261215"));
+        assert!(!joined.contains("active state"));
+        let card = format_host_session_card(
+            "cursor",
+            cwd,
+            kernel.len(),
+            "claude-standard",
+            "standard",
+            true,
+        );
+        let card = card.join("\n");
+        assert!(card.contains("=== cursor session ==="));
+        assert!(card.contains("not a git workspace"));
+        assert!(card.contains("work_memory.focus=declared"));
+        assert!(card.contains("exact_project_rows=1"));
+        assert!(host_scope_is_app_home(cwd));
+        assert!(!host_scope_is_app_home("/Data/CascadeProjects/agent-bridge"));
+    }
+
+    #[test]
+    fn codex_and_chatgpt_keep_foreign_handoffs_out_of_the_kernel() {
+        let cwd = "/home/pallasting/.codex";
+        let foreign = handoff(
+            "other-project",
+            Some("project:/Data/CascadeProjects/xieding"),
+            &["continuity_role:state"],
+        );
+        let (kernel, reference): (Vec<_>, Vec<_>) = [foreign].into_iter().partition(|row| {
+            scope_is_exact_project(row.scope.as_deref(), cwd)
+        });
+        assert!(kernel.is_empty());
+        let index = format_host_reference_index("codex", &reference, 3).unwrap().join("\n");
+        assert!(index.contains("=== codex reference"));
+        assert!(index.contains("other-project"));
+        assert!(!index.contains("active state"));
+        let codex = format_host_session_card("codex", cwd, 0, "codex-voice", "essential", true).join("\n");
+        assert!(codex.contains("client=codex"));
+        assert!(codex.contains("work_memory.focus=declared"));
+        assert!(codex.contains("workspace absolute cwd"));
+        let chatgpt = format_host_session_card("chatgpt", cwd, 0, "chatgpt-read", "essential", false).join("\n");
+        assert!(chatgpt.contains("client=chatgpt"));
+        assert!(chatgpt.contains("work_memory.focus=not-declared"));
+        assert!(!chatgpt.contains("part=cue"));
+        let home = std::env::var("HOME").unwrap_or_default();
+        assert!(!home.is_empty());
+        assert!(host_scope_is_app_home(&home));
+        assert!(host_scope_is_app_home(&format!("{home}/.codex")));
+    }
+}
+
+fn scope_is_exact_project(scope: Option<&str>, cwd: &str) -> bool {
+    let Some(scope) = scope else {
+        return false;
+    };
+    scope.trim_end_matches('/').strip_prefix("project:") == Some(cwd.trim_end_matches('/'))
+}
+
+fn host_session_client() -> Option<String> {
+    match std::env::var("AGENT_BRIDGE_CLIENT").ok().as_deref() {
+        Some(client @ ("cursor" | "codex" | "chatgpt")) => Some(client.to_string()),
+        _ => None,
+    }
+}
+
+fn host_declares_work_memory_focus(client: &str) -> bool {
+    matches!(client, "cursor" | "codex")
+}
+
+fn host_scope_is_app_home(cwd: &str) -> bool {
+    let cwd = cwd.trim_end_matches('/');
+    if cwd.ends_with("/.cursor")
+        || cwd.contains("/.cursor/")
+        || cwd.ends_with("/.grok")
+        || cwd.contains("/.grok/")
+        || cwd.ends_with("/.codex")
+        || cwd.contains("/.codex/")
+        || cwd.ends_with("daemon-cwd")
+    {
+        return true;
+    }
+    std::env::var("HOME").ok().is_some_and(|home| {
+        let home = home.trim_end_matches('/');
+        !home.is_empty() && cwd == home
+    })
+}
+
+fn format_host_session_card(
+    client: &str,
+    cwd: &str,
+    exact_project_rows: usize,
+    toolset: &str,
+    profile: &str,
+    focus_declared: bool,
+) -> Vec<String> {
+    let focus = if focus_declared {
+        "declared"
+    } else {
+        "not-declared"
+    };
+    let mut lines = vec![
+        format!("=== {client} session ==="),
+        format!(
+            "runtime: {} sha={} client={client} toolset={toolset} profile={profile} work_memory.focus={focus}",
+            crate::build_identity::GIT_DESCRIBE,
+            crate::build_identity::GIT_SHA,
+        ),
+    ];
+    if host_scope_is_app_home(cwd) || !std::path::Path::new(cwd).join(".git").exists() {
+        lines.push(format!(
+            "scope: {cwd} is not a git workspace. exact_project_rows={exact_project_rows}."
+        ));
+        if focus_declared {
+            lines.push(
+                "Next: call session_bootstrap and work_memory.focus with the workspace absolute cwd. Read part=cue first, then expand only with the returned revision."
+                    .to_string(),
+            );
+        } else {
+            lines.push(
+                "Next: this connection does not declare work_memory.focus. Use only tools listed for it, and pass the workspace absolute cwd to session_bootstrap."
+                    .to_string(),
+            );
+        }
+    } else {
+        lines.push(format!(
+            "scope: project:{} exact_project_rows={exact_project_rows}.",
+            cwd.trim_end_matches('/')
+        ));
+        if focus_declared {
+            lines.push(
+                "Next: work_memory.focus with this cwd, slot=active, part=cue, before multi-step work. Expand only with the returned revision."
+                    .to_string(),
+            );
+        } else {
+            lines.push(
+                "Next: this connection does not declare work_memory.focus. Use only tools listed for it."
+                    .to_string(),
+            );
+        }
+    }
+    lines.push(
+        "Plan steps shown elsewhere stay agent_reported until plan_load reports verified_done_count."
+            .to_string(),
+    );
+    lines.push(
+        "Rows outside this exact project scope are references. They do not authorize the current task."
+            .to_string(),
+    );
+    lines.push(String::new());
+    lines
+}
+
+fn format_host_reference_index(
+    client: &str,
+    rows: &[MemoryRecord],
+    limit: usize,
+) -> Option<Vec<String>> {
+    if rows.is_empty() || limit == 0 {
+        return None;
+    }
+    let mut out = vec![
+        format!("=== {client} reference (not current workspace) ==="),
+        "Outside the exact project scope. Not current-task authority.".to_string(),
+    ];
+    for row in rows.iter().take(limit) {
+        out.push(format!("  - [{}] {}", row.kind, row.key));
+    }
+    if rows.len() > limit {
+        out.push(format!(
+            "  [...{} more outside this scope omitted, use memory_search]",
+            rows.len() - limit
+        ));
+    }
+    out.push(String::new());
+    Some(out)
 }
 
 fn format_continuity_kernel_row(r: &MemoryRecord, snippet_len: usize) -> String {
@@ -27676,6 +27874,16 @@ impl McpTool for SessionBootstrapTool {
             )));
         }
 
+        let host_client = host_session_client();
+        let (kernel_rows, host_reference_rows): (Vec<MemoryRecord>, Vec<MemoryRecord>) =
+            if host_client.is_some() {
+                rows.iter().cloned().partition(|row| {
+                    scope_is_exact_project(row.scope.as_deref(), &cwd)
+                })
+            } else {
+                (rows.clone(), Vec::new())
+            };
+
         let mode_tag = if query.is_some() { " | semantic" } else { "" };
         let mut lines = if is_compact {
             vec![
@@ -27689,6 +27897,21 @@ impl McpTool for SessionBootstrapTool {
                 String::new(),
             ]
         };
+
+        if let Some(client) = host_client.as_deref() {
+            let toolset = std::env::var("AGENT_BRIDGE_TOOLSET")
+                .unwrap_or_else(|_| "unset".to_string());
+            let profile = std::env::var("AGENT_BRIDGE_TOOL_PROFILE")
+                .unwrap_or_else(|_| "unset".to_string());
+            lines.extend(format_host_session_card(
+                client,
+                &cwd,
+                kernel_rows.len(),
+                &toolset,
+                &profile,
+                host_declares_work_memory_focus(client),
+            ));
+        }
 
         if handoff_candidate_limit_reached {
             lines.extend([
@@ -28103,13 +28326,18 @@ impl McpTool for SessionBootstrapTool {
         // routing it through cap_block_lines again would re-truncate the
         // index lines the floor exists to protect.
         if let Some(block) = format_continuity_kernel_block(
-            &rows,
+            if host_client.is_some() { &kernel_rows } else { &rows },
             is_compact,
             snippet_len,
             BUDGET_CONTINUITY_KERNEL,
             BUDGET_CONTINUITY_KERNEL_INDEX,
         ) {
             lines.extend(block);
+        }
+        if let Some(client) = host_client.as_deref() {
+            if let Some(block) = format_host_reference_index(client, &host_reference_rows, 3) {
+                lines.extend(block);
+            }
         }
         // Work memory already has a resume-aware block above. Exclude it from
         // the generic prefix-snippet list so bootstrap does not duplicate the

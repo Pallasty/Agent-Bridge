@@ -12,5 +12,6 @@ the official Cursor profile from `agent-bridge setup --frontend cursor`:
 Codex-only keys (`AGENT_BRIDGE_CODEX_HOST`, etc.) were removed from this server
 entry. Other MCP servers in `mcp.json` were left unchanged.
 
-**Required:** In Cursor, run **Developer → Reload Window** so MCP `tools/list`
-refreshes (~98 tools). See `docs/CURSOR-MCP-SETUP.md`.
+**Required:** Fully quit and reopen Cursor or Grok Build. This host has no
+Reload Window command that restarts MCP. The existing process keeps the
+previous binary until it exits. See `docs/CURSOR-MCP-SETUP.md`.

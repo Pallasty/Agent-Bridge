@@ -48,7 +48,11 @@ gates; template overlap in `work_memory` silently retired live focus slots.
 
 ## User manual steps
 
-- **Cursor:** Developer → **Reload Window** after `~/.cursor/mcp.json` profile
-  change (see `docs/CURSOR-MCP-SETUP.md`).
+- **Cursor / Grok Build:** fully quit and reopen after `~/.cursor/mcp.json`
+  profile change (see `docs/CURSOR-MCP-SETUP.md`). A menu reload does not
+  replace the running MCP process.
+- **Codex / ChatGPT:** new MCP connections use the same exact-project
+  bootstrap rule. Foreign handoffs stay in a short reference index.
+  `work_memory.focus` is named only for Cursor and Codex connections.
 - **Push:** Owner SSH push to `pallasty`, GitLab `master` (`-o ci.skip`), and
   `github` backup after local commit and governance PASS.
