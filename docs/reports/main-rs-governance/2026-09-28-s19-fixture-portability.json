@@ -82,7 +82,7 @@
     "schema": "agent_bridge.worktree_session_cli_parity.v1",
     "baseline_sha256": "03c21a3124867e520885567a8397ea762fab501c534b8470e3eb3b4eef98f94d",
     "candidate_sha256": "31332606c347d6cdc7695e96746d6c65671a3dc41305a7c160a57fefaec15bb2",
-    "script_sha256": "dd4068630d354d996d372d48d93c4e255c0628cca8b66d072f6a63775cdeb0db",
+    "script_sha256": "83c1394ee205140848e88120cbc1b577259fd30ca119a0720ba8429af40cc15e",
     "inputs_unchanged_during_comparison": true,
     "passed": 34,
     "total": 34,

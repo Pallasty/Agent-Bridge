@@ -139,6 +139,44 @@ class DesktopInvokeTests(unittest.TestCase):
         self.assertFalse(coverage["complete"])
         self.assertEqual(coverage["stop_reason"], "depth_budget")
 
+    def test_unreadable_branch_cannot_shift_target_or_establish_absence(self) -> None:
+        mod = load_module()
+        node_type, _ = self.fake_atspi([])
+        bad_node = mock.Mock()
+        bad_node.getRoleName.side_effect = OSError("gone")
+        bad_count = node_type("panel", "unavailable")
+        bad_children = mock.Mock(wraps=bad_count)
+        bad_children.name = "unavailable"
+        type(bad_children).childCount = mock.PropertyMock(side_effect=OSError("gone"))
+        for first, reason in [(None, "unreadable_child"), (bad_node, "unreadable_node"),
+                              (bad_children, "unreadable_children")]:
+            with self.subTest(reason=reason):
+                _, api = self.fake_atspi([first, node_type("button", "later")])
+                with mock.patch.dict(sys.modules, {"pyatspi": api}):
+                    target, _, _, coverage = mod.find_element("large", "button", None, 0)
+                self.assertIsNone(target)
+                self.assertFalse(coverage["complete"])
+                self.assertEqual(coverage["stop_reason"], reason)
+
+    def test_scoped_lookup_rejects_unknown_ancestry(self) -> None:
+        mod = load_module()
+        node_type, _ = self.fake_atspi([])
+        _, api = self.fake_atspi([node_type("button", "later")])
+        with mock.patch.dict(sys.modules, {"pyatspi": api}), mock.patch.object(
+            mod, "_pid_scope", return_value=None
+        ):
+            target, _, _, coverage = mod.find_element("large", "button", None, 0, cage_pid=33)
+        self.assertIsNone(target)
+        self.assertEqual(coverage["stop_reason"], "scope_unavailable")
+        self.assertFalse(coverage["complete"])
+
+    def test_stat_with_spaces_or_parentheses_preserves_parent_identity(self) -> None:
+        mod = load_module()
+        with mock.patch("builtins.open", mock.mock_open(read_data="4242 (My ) App) S 123 999 888")):
+            self.assertTrue(mod.pid_is_descendant(4242, 123))
+        with mock.patch("builtins.open", side_effect=OSError("unavailable")):
+            self.assertFalse(mod.pid_is_descendant(4242, 123))
+
 
 if __name__ == "__main__":
     unittest.main()

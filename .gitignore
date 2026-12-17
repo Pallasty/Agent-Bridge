@@ -17,7 +17,13 @@ __pycache__/
 *.db
 *.db-shm
 *.db-wal
+sufan-working-*.sqlite
 .worktrees/
+
+# Story-reader app scratch (not Agent-Bridge core)
+apps/story-reader/
+scripts/story_*.py
+tests/test_story_*.py
 .fastembed_cache/
 .agent-bridge/
 *.vsix

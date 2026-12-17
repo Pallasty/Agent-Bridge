@@ -7,6 +7,8 @@ import argparse
 import pathlib
 import sys
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -35,12 +37,45 @@ class RecoverHintTests(unittest.TestCase):
         self.assertEqual(dv.recover_hint("error", None), "escalate")
         # unmet + diverged -> replan (state moved unexpectedly: do NOT blindly retry)
         self.assertEqual(dv.recover_hint("unmet", "diverged"), "replan")
-        # unmet + unchanged (or unknown) -> retry (idempotent retry is safe)
-        self.assertEqual(dv.recover_hint("unmet", "unchanged"), "retry")
-        self.assertEqual(dv.recover_hint("unmet", None), "retry")
+        self.assertEqual(dv.recover_hint("unmet", "unchanged"), "replan")
+        self.assertEqual(dv.recover_hint("unmet", None), "replan")
+
+    def test_unmet_recommends_only_an_observation(self) -> None:
+        for before, check in [(True, "desktop_verify"), (None, "desktop_verify"),
+                              (False, "desktop_snapshot")]:
+            with self.subTest(before=before), patch.object(
+                dv, "evaluate", return_value=(False, {"count": 1}, None)
+            ):
+                result = dv.run(ns(app="player", before_present=before, timeout=0))
+                self.assertEqual(result["recover"], "replan")
+                self.assertEqual(result["recovery"], {"next_check": check, "repeat_action": False})
+
+    def test_late_effect_needs_no_second_action(self) -> None:
+        with patch.object(dv, "evaluate", side_effect=[
+            (False, {"count": 1}, None), (True, {"count": 0}, None),
+        ]), patch.object(dv.time, "sleep"):
+            result = dv.run(ns(app="player", before_present=True))
+        self.assertEqual(result["polls"], 2)
+        self.assertEqual(result["recover"], "proceed")
+        self.assertEqual(result["recovery"], {"next_check": None, "repeat_action": False})
 
 
 class WindowMatchesTests(unittest.TestCase):
+    def test_failed_window_read_cannot_verify_window_gone(self) -> None:
+        with patch("desktop_snapshot._sway_env", return_value={}), patch(
+            "desktop_snapshot.collect_windows", return_value=[{"error": "swaymsg failed"}]
+        ):
+            result = dv.run(ns(expect="window_gone", win_app_id="player", timeout=0))
+        self.assertEqual(result["verdict"], "error")
+        self.assertFalse(result["recovery"]["repeat_action"])
+
+    def test_empty_successful_window_read_can_confirm_absence(self) -> None:
+        with patch("desktop_snapshot._sway_env", return_value={}), patch(
+            "desktop_snapshot.collect_windows", return_value=[]
+        ):
+            result = dv.run(ns(expect="window_gone", win_app_id="player", timeout=0))
+        self.assertEqual(result["verdict"], "verified")
+
     def test_requires_at_least_one_selector(self):
         win = {"app_id": "zenity", "pid": 10, "title": "Save?"}
         self.assertFalse(dv.window_matches(win, None, None, None))
@@ -109,6 +144,45 @@ class ExitCodeTests(unittest.TestCase):
 
 
 class BoundedResolutionTests(unittest.TestCase):
+    def test_unreadable_state_cannot_prove_absence(self) -> None:
+        node = Mock()
+        api = SimpleNamespace(STATE_CHECKED=1)
+        for failure in ("getState", "contains", "missing_constant", "unknown"):
+            with self.subTest(failure=failure):
+                node.getState.side_effect = OSError() if failure == "getState" else None
+                node.getState.return_value.contains.side_effect = (
+                    OSError() if failure == "contains" else None
+                )
+                node.getState.return_value.contains.return_value = None
+                states, unknown = dv._element_states(
+                    node, object() if failure == "missing_constant" else api
+                )
+                self.assertIn("checked", unknown)
+                match = {"states": states, "unknown_states": unknown}
+                with patch.object(dv, "resolve_atspi_matches", return_value=(
+                    [match], None, {"complete": True}
+                )):
+                    for expect in ("state_is", "state_not"):
+                        result = dv.run(ns(app="player", expect=expect, state="checked"))
+                        self.assertEqual(result["verdict"], "error")
+                        self.assertEqual(result["error"]["code"], "state_unavailable")
+                    self.assertTrue(dv.evaluate(ns(app="player", expect="element_appeared"))[0])
+
+    def test_explicitly_false_state_still_verifies(self) -> None:
+        node = Mock()
+        node.getState.return_value.contains.return_value = False
+        states, unknown = dv._element_states(node, SimpleNamespace(STATE_CHECKED=1))
+        with patch.object(dv, "resolve_atspi_matches", return_value=(
+            [{"states": states, "unknown_states": unknown}], None, {"complete": True}
+        )):
+            result = dv.run(ns(app="player", expect="state_not", state="checked"))
+        self.assertEqual(result["verdict"], "verified")
+
+    def test_missing_coverage_cannot_prove_absence(self) -> None:
+        with patch.object(dv, "resolve_atspi_matches", return_value=([], None, None)):
+            result = dv.run(ns(app="player", expect="element_gone"))
+        self.assertEqual(result["error"]["code"], "search_incomplete")
+
     def test_state_is_uses_resolved_match_states(self):
         original = dv.resolve_atspi_matches
         dv.resolve_atspi_matches = lambda *args, **kwargs: (

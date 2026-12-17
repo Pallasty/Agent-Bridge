@@ -13,7 +13,7 @@
     "candidate_head": "9e2f22c53a9495c7ba9c9d7e24cb436cde4bf4c1",
     "harness_sha256": "6fa6996acbe098693499db5c57a2195ba58039a0731eec5bc92f6dac0d692113",
     "candidate_main_sha256": "ef4c38c8ed7ed54c811d399e69d720f493c708e31ce1587f384de04db4ac292a",
-    "store_source_sha256": "0f76176c745995fd95310fad4d31e6765654c780f6820fd69ef9b58292fee779",
+    "store_source_sha256": "e179f49af4aee2a711b04d457d0acc350b0839e24f3cccab11891d2588dd5df7",
     "candidate_module_sha256": "9a208c53c55a1df116858d4081451e17d5535028f344d3bdb2e50160b8c694f5",
     "baseline_extraction": {
       "first_line": 8835,
@@ -143,7 +143,7 @@
     "schema": "agent_bridge.instinct_cli_parity.v1",
     "baseline_sha256": "df314327c1bc3af5a7e8a73c860d3e7f90ad9bb039577f944a5d7fc9798e7b73",
     "candidate_sha256": "0aa5bc1cbb38aba371f058489b0884910f90e6d0582dd4d52e071fa50eb4049e",
-    "script_sha256": "822248e7176be5136ca87c7aa3fefa8620625a0f4d87bf58715d1b2673a1e2e1",
+    "script_sha256": "4f0662118603cf964dd1d4683d0c3873eb0bde53db0c61b015c9997488cf1109",
     "binaries_unchanged_during_comparison": true,
     "script_unchanged_during_comparison": true,
     "passed": 79,

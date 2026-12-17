@@ -149,7 +149,13 @@ mod tests {
         ProjectionRequest {
             intent_id: IntentId::from_raw("runtime-intent"),
             operation: "terminal_write".into(),
-            arguments: json!({"keys": "temporary"}),
+            arguments: json!({"terminal":"test-1", "keys":"temporary"}),
+            expected_after: Some(ab_world_core::EffectExpectation {
+                source: "terminal_read".into(),
+                target: [("terminal".into(), json!("test-1"))].into(),
+                required: [("text".into(), json!("temporary"))].into(),
+                max_age_ms: 100,
+            }),
             precondition: observation(),
             reversible: true,
         }
@@ -171,12 +177,29 @@ mod tests {
         let plan = gate
             .prepare_plan(&attention(), &authority(), request())
             .unwrap();
+        let execution = json!({"plan_id":plan.plan_id, "dispatched_at_unix_ms":110});
+        let outcome = json!({"checked_at_unix_ms":130});
+        assert!(matches!(
+            gate.record_verified_effect(
+                &plan,
+                execution.clone(),
+                outcome.clone(),
+                observation(),
+                None
+            ),
+            Err(EmbodimentRuntimeError::ReceiptRejected(_))
+        ));
+        let mut after = observation();
+        after.source = "terminal_read".into();
+        after.observed_at_unix_ms = 120;
+        after.freshness_ms = 0;
+        after.payload = json!({"terminal":"test-1","text":"temporary"});
         let receipt = gate
             .record_verified_effect(
                 &plan,
-                json!({"submitted": true}),
-                json!({"read_back": true}),
-                observation(),
+                execution,
+                outcome,
+                after,
                 Some(json!({"rollback": "remove temporary marker"})),
             )
             .unwrap();

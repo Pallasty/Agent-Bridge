@@ -2705,13 +2705,14 @@ fn desktop_snapshot_error(error: Value) -> ToolResult {
 // Read-only postflight verifier — the "verify"+"recover" leg of the Linux Computer
 // Use loop (thread 79). After a desktop_invoke / desktop_action, this re-observes the
 // bus (AT-SPI registry + sway tree) and checks ONE expectation, POLLING until it holds
-// or times out, returning a `recover` hint (proceed|retry|replan|escalate) that maps
+// or times out, returning a `recover` hint (proceed|replan|escalate) that maps
 // 1:1 to the caller's next move. It never clicks/types/moves anything, so observing the
 // REAL desktop is safe + ungated (like desktop_snapshot); --cage-pid / --swaysock only
 // SCOPE what counts as present.
 
 const DESKTOP_VERIFY_SEMANTIC_SCHEMA: &str = "agent_bridge.semantic_bus.desktop_verify.v0";
 const DESKTOP_VERIFY_SOURCE_SCHEMA: &str = "desktop_verify/v0";
+mod desktop_recovery;
 
 pub struct DesktopVerifyTool {
     _hub: Hub,
@@ -2737,8 +2738,8 @@ impl McpTool for DesktopVerifyTool {
                  checks ONE expectation, polling until it holds or `poll_timeout_secs` elapses \
                  (GUIs animate — a single check races the toolkit). Reuses the SAME selector you \
                  acted on. Returns verdict (verified|unmet|error) and a `recover` hint \
-                 (proceed|retry|replan|escalate) that maps 1:1 to your next move; an optional \
-                 before-fingerprint splits a miss into unchanged (retry) vs diverged (replan). \
+                 (proceed|replan|escalate). On a miss, use recovery.next_check to check the \
+                 original effect or refresh a changed target. Never repeat an uncertain act. \
                  Never clicks/types/moves — observing the real desktop is safe; cage_pid/swaysock \
                  only scope what counts as present."
                 .into(),
@@ -2779,7 +2780,7 @@ impl McpTool for DesktopVerifyTool {
                     "semantic_bus": {
                         "type": "boolean",
                         "default": false,
-                        "description": "When true, wrap the read-only desktop_verify/v0 payload as agent_bridge.semantic_bus.desktop_verify.v0. Default false preserves the existing payload exactly apart from mcp_wrapper."
+                        "description": "Wrap the desktop_verify/v0 payload as agent_bridge.semantic_bus.desktop_verify.v0. Both forms normalize legacy postflight recovery hints."
                     },
                     "semantic_include_raw": {
                         "type": "boolean",
@@ -2899,6 +2900,16 @@ impl McpTool for DesktopVerifyTool {
         // to an error envelope when the JSON itself is unreadable.
         match serde_json::from_str::<Value>(&stdout) {
             Ok(mut payload) => {
+                if !desktop_recovery::normalize(
+                    &mut payload,
+                    &args,
+                    output.status.success() && !stdout_truncated,
+                ) {
+                    return Ok(desktop_verify_error(json!({
+                        "code": "invalid_verification_evidence",
+                        "message": "verifier output did not establish the requested postcondition"
+                    })));
+                }
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert(
                         "mcp_wrapper".to_string(),
@@ -2945,15 +2956,7 @@ fn desktop_verify_semantic_bus_payload(verify: &Value, include_raw: bool) -> Val
         .get("verdict")
         .and_then(Value::as_str)
         .unwrap_or("unknown");
-    let source_recover = verify
-        .get("recover")
-        .and_then(Value::as_str)
-        .unwrap_or_else(|| match source_verdict {
-            "verified" => "proceed",
-            "error" => "escalate",
-            "unmet" => "retry",
-            _ => "replan",
-        });
+    let source_recover = desktop_recovery::hint(verify);
     let selector = verify.get("selector").cloned().unwrap_or_else(|| json!({}));
     let scope = verify.get("scope").cloned().unwrap_or_else(|| json!({}));
     let observed = verify.get("observed").cloned().unwrap_or_else(|| json!({}));
@@ -3079,6 +3082,7 @@ fn desktop_verify_semantic_bus_payload(verify: &Value, include_raw: bool) -> Val
             },
             "verified_to": if semantic_verdict == "verified" { json!("postcondition") } else { Value::Null },
             "recover": semantic_recover,
+            "recovery": desktop_recovery::plan(verify),
             "raw_available": true
         },
         "presentation": {
@@ -3091,6 +3095,7 @@ fn desktop_verify_semantic_bus_payload(verify: &Value, include_raw: bool) -> Val
                 "expect": expect,
                 "source_verdict": source_verdict,
                 "recover": semantic_recover,
+                "recovery": desktop_recovery::plan(verify),
                 "observed_count": observed.get("count").cloned().unwrap_or(Value::Null)
             },
             "ingestion": {
@@ -3176,6 +3181,9 @@ fn desktop_verify_error(error: Value) -> ToolResult {
     let mut result = ToolResult::json_text(&json!({
         "schema": "desktop_verify_mcp_error.v0",
         "status": "error",
+        "verdict": "error",
+        "recover": "escalate",
+        "recovery": {"repeat_action": false, "next_check": null},
         "error": error,
     }));
     result.is_error = true;
@@ -10973,6 +10981,10 @@ fn desktop_invoke_error(error: Value) -> ToolResult {
     let mut result = ToolResult::json_text(&json!({
         "schema": "desktop_invoke_mcp_error.v0",
         "status": "error",
+        "recovery": {
+            "repeat_action": false,
+            "next_check": (error["code"] == "timeout").then_some("desktop_verify")
+        },
         "error": error,
     }));
     result.is_error = true;
@@ -11032,7 +11044,8 @@ impl McpTool for DesktopSemanticTaskTool {
             name: self.name().into(),
             description: "Bounded Linux desktop semantic task transaction. Runs one compact, \
                  auditable snapshot -> AT-SPI invoke -> postcondition verify loop and returns \
-                 a single recover decision (proceed|retry|replan|escalate). The snapshot and \
+                 a single recover decision (proceed|retry|replan|escalate). A possible dispatch \
+                 requires checking the effect before any repeat. The snapshot and \
                  verify legs are read-only. The invoke leg is allowed only with dry_run=true \
                  or a positive cage_pid whose process subtree owns the target; host mutation, \
                  coordinate input, host-confirm tokens, and capability grants are not exposed. \
@@ -11277,6 +11290,7 @@ impl McpTool for DesktopSemanticTaskTool {
                 "status": "action_failed",
                 "verdict": "error",
                 "recover": recover,
+                "recovery": desktop_recovery::after_invoke_error(invoke_payload.as_ref()),
                 "safety": desktop_semantic_task_safety(dry_run, cage_pid),
                 "selector": selector,
                 "expect": expect,
@@ -11346,10 +11360,8 @@ impl McpTool for DesktopSemanticTaskTool {
             .unwrap_or("error");
         let recover = verify_payload
             .as_ref()
-            .and_then(|payload| payload.get("recover"))
-            .and_then(Value::as_str)
-            .filter(|value| matches!(*value, "proceed" | "retry" | "replan" | "escalate"))
-            .unwrap_or(if verdict == "verified" { "proceed" } else { "escalate" });
+            .map(desktop_recovery::hint)
+            .unwrap_or("escalate");
         let status = match verdict {
             "verified" => "verified",
             "unmet" => "unmet",
@@ -11360,6 +11372,7 @@ impl McpTool for DesktopSemanticTaskTool {
             "status": status,
             "verdict": verdict,
             "recover": recover,
+            "recovery": desktop_recovery::plan(verify_payload.as_ref().unwrap_or(&Value::Null)),
             "safety": desktop_semantic_task_safety(dry_run, cage_pid),
             "selector": selector,
             "expect": expect,
@@ -11591,7 +11604,8 @@ fn desktop_semantic_task_verification_summary(payload: Option<&Value>) -> Value 
     json!({
         "schema": payload.get("schema").cloned().unwrap_or(Value::Null),
         "verdict": payload.get("verdict").cloned().unwrap_or_else(|| json!("error")),
-        "recover": payload.get("recover").cloned().unwrap_or_else(|| json!("escalate")),
+        "recover": desktop_recovery::hint(payload),
+        "recovery": desktop_recovery::plan(payload),
         "change": payload.get("change").cloned().unwrap_or(Value::Null),
         "held_after_ms": payload.get("held_after_ms").cloned().unwrap_or(Value::Null),
         "polls": payload.get("polls").cloned().unwrap_or(Value::Null),
@@ -11617,7 +11631,8 @@ fn desktop_semantic_task_invoke_recover(payload: Option<&Value>) -> &'static str
     match code {
         "missing_selector" | "host_invoke_not_exposed" | "script_missing" | "search_incomplete" => "replan",
         "target_not_found" => "retry",
-        "timeout" | "spawn_failed" => "retry",
+        "timeout" => "replan",
+        "spawn_failed" => "retry",
         _ if message.contains("no matching accessible") => "retry",
         _ => "escalate",
     }
@@ -23824,7 +23839,9 @@ fn format_work_memory_resume_row(record: &MemoryRecord, snippet_len: usize) -> S
     }
 
     let precompact = record.tags.iter().any(|tag| tag == "source:precompact");
-    let cue = if precompact {
+    let cue = if let Some(cue) = mobile::install_check::resume_cue(record) {
+        truncate_chars(&cue, snippet_len).0
+    } else if precompact {
         tail_chars(&record.content, snippet_len).0
     } else {
         let next = section(&record.content, "## Next Step");
@@ -23867,7 +23884,7 @@ fn format_cross_node_peer_block(rows: &[MemoryRecord], is_compact: bool) -> Opti
     ];
     for r in rows.iter().take(3) {
         let scope = r.scope.as_deref().unwrap_or("?");
-        let (snippet, _, _) = truncate_chars(&r.content, 90);
+        let (snippet, _, _) = work_focus::snippet(r, 90, true);
         let snippet = snippet.replace('\n', " ");
         out.push(format!("[{scope}] {}: {snippet}…", r.key));
     }
@@ -24138,6 +24155,8 @@ impl McpTool for AgentTaskContractPreviewTool {
     }
 }
 
+mod work_focus;
+
 pub struct WorkMemoryTool {
     hub: Hub,
 }
@@ -24163,10 +24182,13 @@ impl McpTool for WorkMemoryTool {
                 "properties": {
                     "op": {
                         "type": "string",
-                        "enum": ["save", "list", "get", "clear", "peers"],
+                        "enum": ["save", "list", "get", "clear", "peers", "focus"],
                         "default": "list",
                         "description": "save overwrites a project/session slot; list returns recent work memories (with cross-node fan-in); get reads one key (omitted key = the cwd/session_id/slot-derived slot key, same addressing as save); clear deletes one slot/key; peers returns ONLY cross-node sibling lanes (a DIFFERENT node working this same project, surfaced via scope-alias) changed since `since_ts` — the cross-node wake delta: 'what did my peers change since I last looked'."
                     },
+                    "part": {"enum":["cue","evidence","files","content"],"description":"focus: read one exact cwd + slot. Start with cue. Supply its revision to expand selected parts. No actions or edits."},
+                    "revision": {"type":"string","pattern":"^[0-9a-f]{64}$"},
+                    "max_bytes": {"type":"integer","minimum":512,"maximum":131072,"description":"focus UTF-8 response text budget, default 1024. Sections are never cut."},
                     "since_ts": { "type": "integer", "description": "[peers] Only return cross-node lanes with updated_at > this unix-seconds cursor. Pass back the response's next_cursor to poll incrementally. Default 0 = all peer lanes." },
                     "cwd": { "type": "string", "description": "Project path for scoping. Defaults to current working directory." },
                     "session_id": { "type": "string", "description": "Optional session namespace. Omit for a shared project slot." },
@@ -24187,7 +24209,7 @@ impl McpTool for WorkMemoryTool {
             }),
         }
     }
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolResult> {
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolResult> {
         let store = match &self.hub.store {
             Some(s) => s.clone(),
             None => return Ok(ToolResult::error("no store configured")),
@@ -24198,6 +24220,12 @@ impl McpTool for WorkMemoryTool {
             .unwrap_or("list")
             .trim()
             .to_lowercase();
+        if op == "focus" {
+            return Ok(work_focus::read(store.as_ref(), args, ctx, self.hub.security.allow_shell_exec).await);
+        }
+        if ["part", "revision", "max_bytes"].iter().any(|key| args.get(key).is_some()) {
+            return Ok(ToolResult::error("part, revision and max_bytes require work_memory op focus"));
+        }
         let cwd = work_memory_cwd(&args);
         let session_id = args
             .get("session_id")
@@ -24335,7 +24363,8 @@ impl McpTool for WorkMemoryTool {
                     let rows: Vec<Value> = rows
                         .into_iter()
                         .map(|r| {
-                            let (snippet, truncated, total_chars) = truncate_chars(&r.content, 240);
+                            let other = r.scope.as_deref() != Some(work_memory_scope(&cwd).as_str());
+                            let (snippet, truncated, total_chars) = work_focus::snippet(&r, 240, other);
                             json!({
                                 "key": r.key,
                                 "scope": r.scope,
@@ -24427,7 +24456,7 @@ impl McpTool for WorkMemoryTool {
                 let rows: Vec<Value> = peers
                     .iter()
                     .map(|r| {
-                        let (snippet, truncated, total_chars) = truncate_chars(&r.content, 200);
+                        let (snippet, truncated, total_chars) = work_focus::snippet(r, 200, true);
                         json!({
                             "key": r.key,
                             "scope": r.scope,
@@ -26747,6 +26776,39 @@ fn format_continuity_kernel_block(
     Some(out)
 }
 
+/// Presentation only: keep the caller's selected records and order intact.
+/// Global constraints remain applicable; visibility alone grants no task authority.
+fn format_bootstrap_scoped_rows(
+    rows: &[MemoryRecord],
+    cwd: &str,
+    snippet_len: usize,
+) -> Vec<String> {
+    let expected = format!("project:{}", cwd.trim_end_matches('/'));
+    let label = |row: &MemoryRecord| {
+        let local = row.scope.as_deref().map(|s| s.trim_end_matches('/')) == Some(expected.as_str());
+        if local {
+            "[current-project source; not execution authority]".to_string()
+        } else {
+            format!("[reference scope={}; not current-project execution authority; constraints still apply]",
+                row.scope.as_deref().unwrap_or("global"))
+        }
+    };
+    let full: Vec<String> = rows.iter().flat_map(|row| {
+        let label = label(row);
+        // Keep the label and snippet together through the line-budget pass.
+        format_bootstrap_memory_rows(std::slice::from_ref(row), snippet_len)
+            .into_iter().map(move |line| format!("{label} {line}"))
+    }).collect();
+    if estimate_tokens_from_text(&full.join("\n")) as usize <= BUDGET_BOOTSTRAP_ROWS {
+        return full;
+    }
+    // Added provenance must not silently evict the tail of a selected page.
+    // Prefer source indexes for the whole page over partial authorization
+    // snippets. The existing outer cap still bounds oversized selections.
+    rows.iter().map(|row| format!("{} [{}] {} [snippet omitted; memory_get for full source]",
+        label(row), row.kind, row.key)).collect()
+}
+
 fn format_bootstrap_memory_rows(rows: &[MemoryRecord], snippet_len: usize) -> Vec<String> {
     rows.iter()
         .map(|r| {
@@ -26978,6 +27040,7 @@ fn format_distill_drafts_block(rows: &[MemoryRecord], is_compact: bool) -> Optio
 /// Refs:
 /// - docs/DESIGN-A1-B1-B3-RECALL-TIMING-v0.md §2.3 mechanism
 /// - thread 10 #218 (design) + #221/#223 (cross-check) + #249 (act unlock)
+#[cfg(test)]
 fn format_project_state_digest_block(
     decisions: &[MemoryRecord],
     handoffs: &[MemoryRecord],
@@ -27018,6 +27081,51 @@ fn format_project_state_digest_block(
         }
         out.extend(format_bootstrap_memory_rows(projects, snippet_len));
     }
+    out.push(String::new());
+    Some(out)
+}
+
+/// Reuses existing picked rows only. Protect the admitted handoff's opening
+/// paragraph from unrelated decisions and give references a separate budget.
+/// Do not infer pending work or authorization from prose or from scope.
+fn format_scoped_project_state_digest_block(
+    decisions: &[MemoryRecord],
+    handoffs: &[MemoryRecord],
+    projects: &[MemoryRecord],
+    cwd: &str,
+    is_compact: bool,
+    snippet_len: usize,
+) -> Option<Vec<String>> {
+    if decisions.is_empty() && handoffs.is_empty() && projects.is_empty() {
+        return None;
+    }
+    let mut current = vec!["=== Current project state (source, not execution authority) ===".into()];
+    let mut references = vec!["=== References (not current-project execution authority) ===".into()];
+    for row in handoffs.iter().chain(decisions).chain(projects) {
+        if bootstrap_handoff_priority_eligible(row, cwd) {
+            current.push(format!("[session_handoff] {} (memory_get for full source)", row.key));
+            let opening = row.content.split("\n\n").next().unwrap_or("");
+            let snippet: String = opening.chars().take(160).collect();
+            let suffix = if opening.chars().count() > 160 { "… [opening truncated; memory_get required]" } else { "" };
+            current.push(format!("{snippet}{suffix}"));
+        } else {
+            // Index every picked source; avoid repeating foreign authorization
+            // prose in the orientation card. Full snippets remain in the
+            // original-order list below, with explicit source labels.
+            references.push(format!("{} scope={}", row.key,
+                row.scope.as_deref().unwrap_or("global")));
+        }
+    }
+    if current.len() == 1 {
+        current.push("No admitted project handoff in this selection; do not infer current work from references.".into());
+    }
+    let mut out = cap_block_lines(current, BUDGET_PROJECT_DIGEST * 7 / 11);
+    if references.len() > 1 {
+        out.extend(cap_block_lines(references, BUDGET_PROJECT_DIGEST * 4 / 11));
+    }
+    // Frontends share the same boundary; these arguments remain available to
+    // the legacy renderer and must not affect retrieval or row selection.
+    let _ = (is_compact, snippet_len);
     out.push(String::new());
     Some(out)
 }
@@ -27917,14 +28025,17 @@ impl McpTool for SessionBootstrapTool {
                 .filter(|r| r.status == "active")
                 .take(3)
                 .collect();
-            if let Some(block) = format_project_state_digest_block(
+            if let Some(block) = format_scoped_project_state_digest_block(
                 &decisions_picked,
                 &handoffs_picked,
                 &projects_picked,
+                &cwd,
                 is_compact,
                 snippet_len,
             ) {
-                lines.extend(cap_block_lines(block, BUDGET_PROJECT_DIGEST));
+                // Already capped independently; a second cap would again
+                // allow references to erase the protected current state.
+                lines.extend(block);
             }
         }
 
@@ -28010,7 +28121,7 @@ impl McpTool for SessionBootstrapTool {
             .cloned()
             .collect();
         lines.extend(cap_block_lines(
-            format_bootstrap_memory_rows(&regular_rows, snippet_len),
+            format_bootstrap_scoped_rows(&regular_rows, &cwd, snippet_len),
             BUDGET_BOOTSTRAP_ROWS,
         ));
         lines.push("=== End Bootstrap ===".to_string());

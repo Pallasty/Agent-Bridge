@@ -12,11 +12,10 @@ Design is for the caller's ergonomics, not minimal surface:
   * the expectation reuses the SAME selector vocabulary you just acted on
     (--app/--role/--name for AT-SPI, --win-* for windows) so verify is a near-copy of
     the act call;
-  * it returns a `recover` hint (proceed|retry|replan|escalate) that maps 1:1 to your
-    next move, so you read ONE field instead of re-deriving intent from raw state;
+  * it returns a `recover` hint and an explicit read-only next check;
   * an optional cheap before-fingerprint (--before-present / --before-focus) splits a
-    miss into `unchanged` (nothing moved -> idempotent retry) vs `diverged` (state
-    moved but not as expected -> re-plan), without forcing a full before-snapshot.
+    miss into `unchanged` (recheck the effect) vs `diverged` (refresh the target).
+    Neither outcome establishes that the original action is safe to repeat.
 
 Strictly READ-ONLY: it never clicks, types, or moves anything — so observing the REAL
 desktop is safe and ungated. Isolation mirrors the act tools only to SCOPE what counts
@@ -24,7 +23,7 @@ as "present": --cage-pid restricts AT-SPI matches to a process subtree, --swayso
 points window checks at a nested compositor.
 
 verdict  : verified | unmet | error
-recover  : proceed   | retry | replan | escalate
+recover  : proceed   | replan | escalate
 change   : unchanged | diverged | null   (only when a before-fingerprint is given)
 """
 from __future__ import annotations
@@ -66,23 +65,28 @@ _STATE_ALIASES = {
 }
 
 
-def _element_states(node, pyatspi) -> list[str]:
-    """Friendly names of the states this accessible currently holds."""
+def _element_states(node: Any, pyatspi: Any) -> tuple[list[str], list[str]]:
+    """Report states that are held and those that could not be read separately."""
     held: list[str] = []
+    unknown: list[str] = []
     try:
         sset = node.getState()
     except Exception:  # noqa: BLE001
-        return held
+        return held, list(_STATE_ALIASES)
     for friendly, const_name in _STATE_ALIASES.items():
         const = getattr(pyatspi, const_name, None)
         if const is None:
+            unknown.append(friendly)
             continue
         try:
-            if sset.contains(const):
+            result = sset.contains(const)
+            if result is None:
+                unknown.append(friendly)
+            elif result:
                 held.append(friendly)
         except Exception:  # noqa: BLE001
-            continue
-    return held
+            unknown.append(friendly)
+    return held, unknown
 
 
 def resolve_atspi_matches(app_match, role_match, name_match, nth, cage_pid,
@@ -105,13 +109,15 @@ def resolve_atspi_matches(app_match, role_match, name_match, nth, cage_pid,
     if node is None:
         return [], None, coverage
     try:
+        states, unknown_states = _element_states(node, pyatspi)
         match = {
             "role": node.getRoleName(),
             "name": node.name or "",
             "app": app_name,
             "pid": app_pid,
             "in_scope": True,
-            "states": _element_states(node, pyatspi),
+            "states": states,
+            "unknown_states": unknown_states,
         }
     except Exception as exc:  # noqa: BLE001
         return [], f"matched AT-SPI target became unreadable: {exc}", coverage
@@ -132,8 +138,12 @@ def collect_sway_windows(swaysock):
         wins = collect_windows(env)
     except Exception as exc:  # noqa: BLE001
         return [], f"swaymsg get_tree failed: {exc}"
-    if isinstance(wins, dict) and wins.get("error"):
-        return [], str(wins["error"])
+    if not isinstance(wins, list):
+        return [], "invalid sway window list"
+    # desktop_snapshot.collect_windows wraps swaymsg failures in a one-row
+    # list. That sentinel must not become an empty set of matching windows.
+    if any(not isinstance(win, dict) or "error" in win for win in wins):
+        return [], "sway window list unavailable"
     return wins, None
 
 
@@ -195,10 +205,10 @@ def evaluate(args) -> tuple[bool, dict[str, Any], Any | None]:
             return False, {"matches": [], "count": 0}, err
         observed = {"matches": matches, "count": len(matches), "search": coverage}
         present = len(matches) > 0
-        if not present and coverage is not None and not coverage["complete"]:
+        if not present and (not coverage or coverage.get("complete") is not True):
             return False, observed, {
                 "code": "search_incomplete",
-                "message": "AT-SPI search budget exhausted before target absence was established",
+                "message": "AT-SPI search did not establish target absence",
             }
         if expect == "element_gone":
             return (not present), observed, None
@@ -209,6 +219,12 @@ def evaluate(args) -> tuple[bool, dict[str, Any], Any | None]:
             observed["note"] = "element_absent"
             return False, observed, None
         want = (args.state or "").lower()
+        if any(not isinstance(m.get("states"), list) or want in m.get("unknown_states", [])
+               for m in matches):
+            return False, observed, {
+                "code": "state_unavailable",
+                "message": f"could not read the requested AT-SPI state {want!r}",
+            }
         has = any(want in m["states"] for m in matches)
         if expect == "state_is":
             return has, observed, None
@@ -228,6 +244,7 @@ def evaluate(args) -> tuple[bool, dict[str, Any], Any | None]:
             else None
         )
         observed = {
+            "window_list_read": True,
             "windows": [
                 {"app_id": w.get("app_id"), "title": _win_title(w) or None, "pid": w.get("pid"),
                  "focused": w.get("focused")}
@@ -253,7 +270,7 @@ def classify_change(args, observed) -> str | None:
     """unchanged vs diverged from a cheap before-fingerprint (only when one is given)."""
     if args.expect in ELEMENT_EXPECTS and args.before_present is not None:
         present_now = observed.get("count", 0) > 0
-        # before_present True + still present  -> nothing moved (retry the same act)
+        # Presence alone cannot distinguish delayed effects from a missed action.
         # before_present True + something else -> handled by holds; reaching here = miss
         if args.before_present == present_now:
             return "unchanged"
@@ -272,10 +289,15 @@ def recover_hint(verdict: str, change: str | None) -> str:
         return "proceed"
     if verdict == "error":
         return "escalate"
-    # unmet
-    if change == "diverged":
-        return "replan"
-    return "retry"  # unchanged or unknown -> idempotent retry is safe
+    return "replan"
+
+
+def recovery_plan(verdict: str, change: str | None) -> dict[str, Any]:
+    """A check can be repeated. A possibly dispatched action stays unconfirmed."""
+    next_check = None
+    if verdict == "unmet":
+        next_check = "desktop_snapshot" if change == "diverged" else "desktop_verify"
+    return {"next_check": next_check, "repeat_action": False}
 
 
 def run(args) -> dict[str, Any]:
@@ -294,12 +316,12 @@ def run(args) -> dict[str, Any]:
     if args.settle > 0:
         time.sleep(min(args.settle, 5.0))
 
-    deadline = time.time() + max(0.0, args.timeout)
+    started = time.monotonic()
+    deadline = started + max(0.0, args.timeout)
     polls = 0
     held = False
     observed: dict[str, Any] = {}
     error: Any | None = None
-    started = time.time()
     held_after_ms: int | None = None
     while True:
         polls += 1
@@ -307,11 +329,12 @@ def run(args) -> dict[str, Any]:
         if error:
             break
         if held:
-            held_after_ms = int((time.time() - started) * 1000)
+            held_after_ms = int((time.monotonic() - started) * 1000)
             break
-        if time.time() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             break
-        time.sleep(max(0.05, args.poll_interval))
+        time.sleep(min(remaining, max(0.05, args.poll_interval)))
 
     if error:
         verdict = "error"
@@ -329,6 +352,7 @@ def run(args) -> dict[str, Any]:
     record.update(
         verdict=verdict,
         recover=recover,
+        recovery=recovery_plan(verdict, change),
         change=change,
         held_after_ms=held_after_ms,
         polls=polls,

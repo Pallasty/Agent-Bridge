@@ -43,9 +43,9 @@ pub struct ObservationEnvelope {
 impl ObservationEnvelope {
     pub fn is_fresh_at(&self, now_unix_ms: u64, max_age_ms: u64) -> bool {
         now_unix_ms
-            .saturating_sub(self.observed_at_unix_ms)
-            .saturating_add(self.freshness_ms)
-            <= max_age_ms
+            .checked_sub(self.observed_at_unix_ms)
+            .and_then(|age| age.checked_add(self.freshness_ms))
+            .is_some_and(|age| age <= max_age_ms)
     }
 }
 
@@ -151,6 +151,8 @@ mod tests {
         };
         assert!(observation.is_fresh_at(104, 10));
         assert!(!observation.is_fresh_at(111, 10));
+        assert!(!observation.is_fresh_at(99, 10));
+        assert!(!observation.is_fresh_at(99, u64::MAX));
     }
 
     #[test]

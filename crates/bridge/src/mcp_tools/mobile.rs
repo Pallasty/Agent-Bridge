@@ -5,6 +5,9 @@
 
 use super::*;
 
+pub(super) mod install_check;
+mod install_report;
+
 // ===========================================================================
 //                        mobile / Android ADB tools
 // ===========================================================================
@@ -1461,15 +1464,17 @@ impl McpTool for MobileHealthTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.name().into(),
-            description: "Collect a compact Android device/app health snapshot: foreground \
-                 package, focus lines, recent crash/error logcat markers, and optional \
-                 UIAutomator canvas/semantic-node analysis."
+            description: "Check Android health (focus, crash markers, optional UI). For a pending \
+                 install, use install_check with explicit serial and package instead: one exact \
+                 package/version read, no UI, logs or install. A match proves current state only."
                 .into(),
             input_schema: json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "serial": mobile_schema_serial(),
-                    "package": { "type": "string", "description": "Optional expected foreground Android package." },
+                    "package": { "type": "string", "description": "Foreground package, or exact package for install_check." },
+                    "install_check": install_check::schema(),
                     "log_lines": { "type": "integer", "minimum": 1, "maximum": 5000, "default": 200 },
                     "include_ui": { "type": "boolean", "default": true },
                     "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 120000, "default": MOBILE_DEFAULT_TIMEOUT_MS }
@@ -1480,6 +1485,21 @@ impl McpTool for MobileHealthTool {
     async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolResult> {
         if let Err(e) = self.hub.security.check(Cap::ShellExec) {
             return Ok(ToolResult::error(e));
+        }
+        // Never fall through to broad diagnostics on an invalid narrow request.
+        if args.get("install_check").is_some() {
+            return Ok(install_check::execute(args, self.hub.store.as_deref()).await);
+        }
+        // A misspelled install_check must not silently collect windows and logs.
+        if !args.as_object().is_some_and(|fields| {
+            fields.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "serial" | "package" | "log_lines" | "include_ui" | "timeout_ms"
+                )
+            })
+        }) {
+            return Ok(ToolResult::error("unexpected mobile_health arguments"));
         }
         let timeout_ms = mobile_timeout_ms(&args);
         let serial = match resolve_mobile_serial(&args, timeout_ms).await {
@@ -6141,8 +6161,7 @@ impl McpTool for MobileInstallApkTool {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: self.name().into(),
-            description: "Install an APK on an Android device via ADB. This mutates the \
-                 selected device and returns the raw install result."
+            description: "Install an APK via ADB. Mutates the selected device. Inspect installer.report, not just exit_code. Stop on cancellation, failure or conflict. An accepted request is not verified effect."
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -6206,11 +6225,21 @@ impl McpTool for MobileInstallApkTool {
             Ok(out) => out,
             Err(e) => return Ok(ToolResult::error(e)),
         };
+        let report = install_report::classify(out.exit_code, &out.stdout, &out.stderr, out.truncated);
         Ok(ToolResult::json_text(&json!({
-            "status": if out.ok() { "ok" } else { "error" },
+            "status": report.status(out.exit_code),
+            "installer": {"report":report.label(),"actor":"unknown"},
             "serial": serial,
             "apk": apk,
             "adb": out.as_json(),
+            "effect_verification": crate::semantic_event::effect_verification(
+                crate::semantic_event::VerdictStatus::Unknown,
+                "installed package and version were not independently read back"
+            ),
+            "recovery": {
+                "repeat_action": false,
+                "next_check": report.next()
+            }
         })))
     }
 }

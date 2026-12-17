@@ -3,19 +3,19 @@
   "stages": {
     "s18": {
       "report": "docs/reports/main-rs-governance/2026-09-13-s18-verification.json",
-      "sha256": "bd3afdfe7a9dd7fe8b4a8caa8c3c95bc0607018fb4303df618d35afc7ebe1e05"
+      "sha256": "b55c64b89e414aea072ef159a9340e895617ad2e67df198f14f1aacf42d7576a"
     },
     "s19": {
       "report": "docs/reports/main-rs-governance/2026-09-28-s19-fixture-portability.json",
-      "sha256": "50e61eee9f8a8d55b9127ccdae14a0a30520ed123d7a334c13923a385142e3e8"
+      "sha256": "09663a84443893fc64729f94b5d679c476d59a81186580a4cf02335d4eb49516"
     },
     "s20": {
       "report": "docs/reports/main-rs-governance/2026-10-25-s20-digest-store-binding.json",
-      "sha256": "cbd85d1c14dac95d74eb6bff87bd351026966fbd6196f0a19fd90c124e8195ac"
+      "sha256": "2c9532bebf920b4c521dd5475b3c04d8ca413a6af4d4fe605ef3656d23119f8c"
     },
     "s21": {
       "report": "docs/reports/main-rs-governance/2026-10-25-s21-digest-store-binding.json",
-      "sha256": "8e49eaccb2aef2059df034b3cb0cf83d7659a738e6bd763468d190ab3d4aa3ff"
+      "sha256": "9d9a131e4e72aacac4da53968fb47437d46103c6811a5b86057ea59ad03cf47b"
     }
   }
 }

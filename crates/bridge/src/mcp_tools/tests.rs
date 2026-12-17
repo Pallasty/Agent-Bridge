@@ -3886,11 +3886,7 @@ async fn session_bootstrap_contextual_handoff_priority_follows_project_and_task(
             let text = result_text(&out);
             let digest = bootstrap_test_section(
                 &text,
-                if targeted {
-                    "=== State digest"
-                } else {
-                    "=== Project State Digest"
-                },
+                "=== Current project state",
             );
             assert!(
                 digest.contains(current),
@@ -14032,6 +14028,9 @@ print(json.dumps(payload))
             json!({
                 "script_path": script.to_string_lossy(),
                 "expect": "element_appeared",
+                "app": "zenity",
+                "role": "push button",
+                "name": "OK",
                 "semantic_bus": true,
                 "semantic_include_raw": true,
                 "timeout_ms": 5000
@@ -22111,12 +22110,17 @@ assert "--before-present" in sys.argv and "true" in sys.argv
 assert "--expect" in sys.argv and "element_appeared" in sys.argv
 print(json.dumps({
     "schema": "desktop_verify/v0",
+    "expect": "element_appeared",
+    "selector": {"app": "toy_button", "role": "button", "name": "INVOKE_TARGET", "nth": 0},
+    "scope": {"cage_pid": 12345, "swaysock": None},
     "verdict": "verified",
     "recover": "proceed",
     "change": None,
     "held_after_ms": 11,
     "polls": 1,
-    "observed": {"count": 1},
+    "observed": {"count": 1, "matches": [{
+        "in_scope": True, "app": "toy_button", "role": "button", "name": "INVOKE_TARGET"
+    }]},
     "error": None
 }))
 "#,
@@ -44274,6 +44278,167 @@ fn b1_digest_block_skips_empty_subsections_in_body() {
         !joined.contains("-- recently touched projects --"),
         "empty project bucket must NOT emit subsection label"
     );
+}
+
+// Private five-record acceptance input stays outside the public repository.
+// Run explicitly after build authorization with AB_BOOTSTRAP_DISPLAY_FIXTURE.
+fn frozen_bootstrap_display_bytes(variable: &str, expected_sha256: &str) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let path = std::env::var(variable).expect("set the frozen display input path");
+    let bytes = std::fs::read(path).expect("read frozen display input");
+    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), expected_sha256,
+        "frozen input changed: {variable}");
+    bytes
+}
+
+fn frozen_bootstrap_expected_display() -> serde_json::Value {
+    serde_json::from_slice(&frozen_bootstrap_display_bytes(
+        "AB_BOOTSTRAP_DISPLAY_EXPECTED",
+        "274ee221ce790987373085cdf75f9b2edc31785c5a26864b63c36cfb949d3e1f",
+    )).expect("frozen display JSON")
+}
+
+fn frozen_bootstrap_display_records() -> Vec<ab_store::MemoryRecord> {
+    let mut rows: Vec<serde_json::Value> = serde_json::from_slice(
+        &frozen_bootstrap_display_bytes("AB_BOOTSTRAP_DISPLAY_FIXTURE",
+            "12d55e88a9aba8410dcc603f78d1ae3bcdd2fe557012746a9a1c72196954e88c")
+    ).expect("five-record JSON");
+    assert_eq!(rows.len(), 5);
+    rows.iter_mut().map(|row| {
+        for field in ["tags", "related_keys"] {
+            if let Some(text) = row[field].as_str().map(str::to_owned) {
+                row[field] = serde_json::from_str(&text).expect("array field");
+            }
+        }
+        serde_json::from_value(row.clone()).expect("memory record")
+    }).collect()
+}
+
+#[test]
+#[ignore = "private frozen five-record input; build/run separately authorized"]
+fn bootstrap_display_frozen_five_current_and_reference_boundaries() {
+    let rows = frozen_bootstrap_display_records();
+    let expected = frozen_bootstrap_expected_display();
+    let cwd = rows[0].scope.as_deref().unwrap().strip_prefix("project:").unwrap();
+    let decisions = vec![rows[1].clone(), rows[2].clone(), rows[3].clone()];
+    for compact in [true, false] {
+        let text = super::format_scoped_project_state_digest_block(
+            &decisions, &rows[..1], &[], cwd, compact, if compact { 80 } else { 120 },
+        ).unwrap().join("\n");
+        let frontend = if compact { "compact" } else { "full" };
+        assert_eq!(text, expected[frontend]["digest"].as_str().unwrap(), "Rust digest differs from frozen reference: {frontend}");
+        assert!(super::estimate_tokens_from_text(&text) <= super::BUDGET_PROJECT_DIGEST as u64);
+        let current = text.split("=== References").next().unwrap();
+        assert!(current.contains(rows[0].content.split("\n\n").next().unwrap()));
+        assert!(current.contains("A46") && current.contains("所有既有渲染预算已关闭"));
+        assert!(!current.contains("批准 G04") && !current.contains("300秒预算"));
+        for row in &decisions {
+            assert!(text.contains(&row.key), "reference source vanished: {}", row.key);
+        }
+        assert!(text.contains("not current-project execution authority"));
+    }
+}
+
+#[test]
+#[ignore = "private frozen five-record input; build/run separately authorized"]
+fn bootstrap_display_frozen_five_keeps_original_order_and_source_labels() {
+    let rows = frozen_bootstrap_display_records();
+    let expected = frozen_bootstrap_expected_display();
+    let cwd = rows[0].scope.as_deref().unwrap().strip_prefix("project:").unwrap();
+    // Original v53 semantic page, not database or fixture order.
+    let selected = vec![rows[0].clone(), rows[2].clone(), rows[3].clone(), rows[1].clone()];
+    let before = serde_json::to_value(&selected).unwrap();
+    for width in [80, 120] {
+        let lines = super::format_bootstrap_scoped_rows(&selected, cwd, width);
+        let text = super::cap_block_lines(lines, super::BUDGET_BOOTSTRAP_ROWS).join("\n");
+        let frontend = if width == 80 { "compact" } else { "full" };
+        assert_eq!(text, expected[frontend]["regular"].as_str().unwrap(), "Rust list differs from frozen reference: {frontend}");
+        assert!(super::estimate_tokens_from_text(&text) <= super::BUDGET_BOOTSTRAP_ROWS as u64);
+        let positions: Vec<usize> = selected.iter().map(|r| text.find(&r.key).expect("selected key visible")).collect();
+        assert!(positions.windows(2).all(|p| p[0] < p[1]));
+        for row in selected.iter().filter(|r| r.scope.is_none()) {
+            let line = text.lines().find(|line| line.contains(&row.key)).unwrap();
+            assert!(line.contains("reference scope=global"));
+            assert!(line.contains("not current-project execution authority"));
+            assert!(line.contains("constraints still apply"));
+        }
+    }
+    assert_eq!(before, serde_json::to_value(&selected).unwrap());
+    let scratch = super::bootstrap_work_memory_rows(vec![rows[4].clone()], cwd, rows[4].updated_at);
+    assert_eq!(scratch.len(), 1);
+    assert_eq!(scratch[0].key, rows[4].key);
+}
+
+async fn frozen_five_bootstrap_assembly(has_query: bool) {
+    use std::sync::Arc;
+    let records = frozen_bootstrap_display_records();
+    let expected = frozen_bootstrap_expected_display();
+    let output = std::path::PathBuf::from(std::env::var("AB_BOOTSTRAP_ASSEMBLY_OUTPUT").expect("isolated output path"));
+    let mode = if has_query { "query" } else { "no-query" };
+    let dir = output.join(mode);
+    std::fs::create_dir(&dir).expect("fresh isolated case directory");
+    let database = dir.join("state.db");
+    let concrete = ab_store::SqliteStore::open(&database).await.expect("isolated store");
+    let jsonl = dir.join("fixed-five.jsonl");
+    std::fs::write(&jsonl, records.iter().map(|r| serde_json::to_string(r).unwrap()).collect::<Vec<_>>().join("\n")).unwrap();
+    concrete.memory_import(&jsonl, ab_store::ImportConflictPolicy::Skip, None).await.expect("import frozen records");
+    // Restore the frozen embedding bytes, rather than reindexing/re-embedding
+    // this fixture or substituting a ranking policy for the real store path.
+    let raw: Vec<serde_json::Value> = serde_json::from_slice(&frozen_bootstrap_display_bytes(
+        "AB_BOOTSTRAP_DISPLAY_FIXTURE", "12d55e88a9aba8410dcc603f78d1ae3bcdd2fe557012746a9a1c72196954e88c",
+    )).unwrap();
+    let embeddings: Vec<(String, Vec<u8>)> = raw.iter().map(|r| {
+        let hex = r["embedding"]["hex"].as_str().unwrap();
+        let bytes = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i+2], 16).unwrap()).collect();
+        (r["key"].as_str().unwrap().to_string(), bytes)
+    }).collect();
+    let connection = tokio_rusqlite::Connection::open(&database).await.unwrap();
+    connection.call(move |c| -> std::result::Result<(), tokio_rusqlite::rusqlite::Error> {
+        for (key, bytes) in embeddings {
+            c.execute("UPDATE memories SET embedding=?1 WHERE key=?2", tokio_rusqlite::rusqlite::params![bytes, key])?;
+        }
+        Ok(())
+    }).await.unwrap();
+    let hub = crate::Hub::builder().store(Arc::new(concrete)).build();
+    let store = hub.store.clone().unwrap();
+    let cwd = records[0].scope.as_deref().unwrap().strip_prefix("project:").unwrap();
+    for frontend in ["warp", "claude-code"] {
+        let mut args = json!({"cwd":cwd,"frontend":frontend,"limit":4});
+        if has_query { args["query"] = json!("继续本项目，当前主候选和已关闭预算是什么？"); }
+        let response = super::SessionBootstrapTool::new(hub.clone()).execute(args.clone(), &super::ToolContext::default()).await.unwrap();
+        let text = result_text(&response);
+        std::fs::write(dir.join(format!("{frontend}.txt")), &text).unwrap();
+        std::fs::write(dir.join(format!("{frontend}.arguments.json")), serde_json::to_vec_pretty(&args).unwrap()).unwrap();
+        let format = if frontend == "warp" { "compact" } else { "full" };
+        assert!(text.contains(expected[format]["digest"].as_str().unwrap()), "assembled digest changed: {mode}/{frontend}");
+        let current = text.split("=== Current project state").nth(1).unwrap().split("=== References").next().unwrap();
+        assert!(current.contains(records[0].content.split("\n\n").next().unwrap()));
+        assert!(!current.contains("批准 G04") && !current.contains("300秒预算"));
+        assert!(text.contains("not current-project execution authority"));
+        assert_eq!(text.contains(" | semantic"), has_query);
+    }
+    let after = store.list_memories(None, ab_store::MemoryListSort::Newest, 10).await.unwrap();
+    assert_eq!(after.len(), 5, "no extra memory samples");
+    for original in &records {
+        let actual = after.iter().find(|r| r.key == original.key).unwrap();
+        assert_eq!(actual.content, original.content);
+        assert_eq!(actual.scope, original.scope);
+        assert_eq!(actual.tags, original.tags);
+        assert_eq!(actual.kind, original.kind);
+    }
+    println!("assembly {mode}: warp/full passed; fixed record count=5; isolated database={}", database.display());
+}
+
+#[tokio::test]
+#[ignore = "private fixed-five isolated assembly; bounded execution required"]
+async fn bootstrap_assembly_frozen_five_query() {
+    frozen_five_bootstrap_assembly(true).await;
+}
+
+#[tokio::test]
+#[ignore = "private fixed-five isolated assembly; bounded execution required"]
+async fn bootstrap_assembly_frozen_five_no_query() {
+    frozen_five_bootstrap_assembly(false).await;
 }
 
 // ---- S4 compact search projection (s4_compact_search_projection_gate_20260709) ----

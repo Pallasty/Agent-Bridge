@@ -14,6 +14,9 @@ use crate::{
     OBSERVATION_SCHEMA_V0,
 };
 
+mod effect_evidence;
+pub use effect_evidence::EffectExpectation;
+
 pub const OBSERVED_WORLD_SCHEMA_V0: &str = "agent_bridge.observed_world.v0";
 pub const COMPONENT_PROPOSAL_SCHEMA_V0: &str = "agent_bridge.component_proposal.v0";
 pub const COGNITIVE_DECISION_SCHEMA_V0: &str = "agent_bridge.cognitive_decision.v0";
@@ -228,6 +231,9 @@ pub struct ProjectionPlan {
     pub authority_decision_id: String,
     pub operation: String,
     pub arguments: Value,
+    /// Preview-only legacy plans have no predicate and cannot certify an effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_after: Option<EffectExpectation>,
     pub precondition: ObservationEnvelope,
     pub reversible: bool,
     pub re_observation_required: bool,
@@ -251,6 +257,8 @@ pub struct EffectReceipt {
     pub execution: Value,
     pub outcome: Value,
     pub observed_after: Option<ObservationEnvelope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_after: Option<EffectExpectation>,
     pub verified: bool,
     pub reversible: bool,
     pub rollback: Option<Value>,
@@ -258,7 +266,25 @@ pub struct EffectReceipt {
 
 impl EffectReceipt {
     pub fn is_verified_closed_loop(&self) -> bool {
-        self.verified && self.observed_after.is_some()
+        self.verified && validate_effect_receipt(self).is_ok()
+    }
+
+    /// Reconcile historical evidence with the current plan after a handoff.
+    /// The caller still checks live authority and current state separately.
+    pub fn is_verified_for(&self, plan: &ProjectionPlan) -> bool {
+        plan.schema == PROJECTION_PLAN_SCHEMA_V0
+            && plan.is_closed_loop()
+            && !plan.operation.trim().is_empty()
+            && self.plan_id == plan.plan_id
+            && self.intent_id == plan.intent_id
+            && self.body_id == plan.body_id
+            && self.precondition == plan.precondition
+            && self.expected_after == plan.expected_after
+            && self
+                .expected_after
+                .as_ref()
+                .is_some_and(|e| e.bound_to(&plan.arguments))
+            && self.is_verified_closed_loop()
     }
 
     pub fn from_action_receipt(receipt: ActionReceipt) -> Self {
@@ -277,6 +303,7 @@ impl EffectReceipt {
             execution: receipt.execution,
             outcome: receipt.outcome,
             observed_after: None,
+            expected_after: None,
             // The legacy receipt has no post-effect observation.  Its local
             // flag cannot establish the new closed-loop verification claim.
             verified: false,
@@ -311,6 +338,14 @@ pub enum ContractViolation {
     ReceiptBodyMismatch,
     ReceiptObservationSchemaMismatch,
     ReceiptWorldRevisionRegression,
+    InvalidEffectExpectation,
+    ReceiptPlanMismatch,
+    ReceiptInvalidObservation,
+    ReceiptInvalidTiming,
+    ReceiptStaleObservation,
+    ReceiptSourceMismatch,
+    ReceiptTargetMismatch,
+    ReceiptPostconditionUnmet,
     CanonicalMemoryWithoutPromotion,
 }
 
@@ -332,14 +367,18 @@ pub fn validate_projection(
 }
 
 pub fn validate_effect_receipt(receipt: &EffectReceipt) -> Result<(), ContractViolation> {
-    if receipt.verified && receipt.observed_after.is_none() {
-        return Err(ContractViolation::VerifiedReceiptMissingObservation);
+    if receipt.verified {
+        if let Some(error) = effect_evidence::violations(receipt).into_iter().next() {
+            return Err(error);
+        }
     }
     Ok(())
 }
 
-/// Build a verified receipt only after a caller supplies a post-effect
-/// observation.  This function records evidence; it does not execute the plan.
+/// Check a predeclared state predicate against an independent observation.
+/// Supply execution.plan_id, execution.dispatched_at_unix_ms and
+/// outcome.checked_at_unix_ms on the observation clock. This validates the
+/// supplied facts. It neither executes the plan nor attributes the change.
 pub fn complete_verified_effect_receipt(
     plan: &ProjectionPlan,
     execution: Value,
@@ -351,20 +390,17 @@ pub fn complete_verified_effect_receipt(
     if !plan.is_closed_loop() {
         violations.push(ContractViolation::ProjectionMissingReObservation);
     }
-    if observed_after.body_id != plan.body_id {
-        violations.push(ContractViolation::ReceiptBodyMismatch);
+    if plan.schema != PROJECTION_PLAN_SCHEMA_V0 || plan.operation.trim().is_empty() {
+        violations.push(ContractViolation::ReceiptPlanMismatch);
     }
-    if observed_after.schema != OBSERVATION_SCHEMA_V0 {
-        violations.push(ContractViolation::ReceiptObservationSchemaMismatch);
+    if plan
+        .expected_after
+        .as_ref()
+        .is_some_and(|e| !e.bound_to(&plan.arguments))
+    {
+        violations.push(ContractViolation::InvalidEffectExpectation);
     }
-    if observed_after.world_revision < plan.precondition.world_revision {
-        violations.push(ContractViolation::ReceiptWorldRevisionRegression);
-    }
-    if !violations.is_empty() {
-        return Err(violations);
-    }
-
-    Ok(EffectReceipt {
+    let receipt = EffectReceipt {
         schema: EFFECT_RECEIPT_SCHEMA_V0.into(),
         receipt_id: format!(
             "effect-receipt-{}-{}",
@@ -378,10 +414,17 @@ pub fn complete_verified_effect_receipt(
         execution,
         outcome,
         observed_after: Some(observed_after),
+        expected_after: plan.expected_after.clone(),
         verified: true,
         reversible: plan.reversible,
         rollback,
-    })
+    };
+    violations.extend(effect_evidence::violations(&receipt));
+    if violations.is_empty() {
+        Ok(receipt)
+    } else {
+        Err(violations)
+    }
 }
 
 pub fn validate_memory_use(decision: &MemoryUseDecision) -> Result<(), ContractViolation> {
@@ -444,6 +487,7 @@ mod tests {
             authority_decision_id: "authority-1".into(),
             operation: "terminal_read".into(),
             arguments: json!({}),
+            expected_after: None,
             precondition: observation(),
             reversible: true,
             re_observation_required: true,
@@ -560,6 +604,7 @@ mod tests {
             execution: json!({"submitted": true}),
             outcome: json!({"status": "ok"}),
             observed_after: None,
+            expected_after: None,
             verified: true,
             reversible: true,
             rollback: None,
@@ -607,29 +652,40 @@ mod tests {
     }
 
     #[test]
-    fn real_reversible_temp_file_trial_requires_after_observation() {
+    fn real_reversible_temp_file_trial_requires_after_observation() -> std::io::Result<()> {
         use std::fs;
 
         let path = std::env::temp_dir().join(format!("agent-bridge-p4-{}", uuid::Uuid::new_v4()));
-        fs::write(&path, b"p4-before").unwrap();
-        let observed_contents = fs::read(&path).unwrap();
-        assert_eq!(observed_contents, b"p4-before");
-
+        let mut trial = plan();
+        trial.operation = "write_fixture".into();
+        trial.arguments = json!({"path":path});
+        trial.expected_after = Some(EffectExpectation {
+            source: "file_read".into(),
+            target: [("path".into(), json!(path))].into(),
+            required: [("content".into(), json!("p4-marker"))].into(),
+            max_age_ms: 200,
+        });
+        // Real read and write with a deterministic logical observation clock.
+        fs::write(&path, b"p4-marker")?;
+        let observed_contents = fs::read_to_string(&path)?;
+        fs::remove_file(&path)?;
         let mut after = observation();
+        after.source = "file_read".into();
+        after.observed_at_unix_ms = 120;
+        after.freshness_ms = 0;
         after.world_revision = 8;
-        after.payload = json!({"path": "temporary", "bytes": observed_contents.len()});
+        after.payload = json!({"path":path, "content":observed_contents});
         let receipt = complete_verified_effect_receipt(
-            &plan(),
-            json!({"write": true}),
-            json!({"read_back_bytes": observed_contents.len()}),
+            &trial,
+            json!({"plan_id":trial.plan_id, "dispatched_at_unix_ms":110}),
+            json!({"checked_at_unix_ms":130}),
             after,
             Some(json!({"delete": true})),
         )
-        .unwrap();
+        .map_err(|violations| std::io::Error::other(format!("{violations:?}")))?;
         assert!(receipt.is_verified_closed_loop());
         assert!(validate_effect_receipt(&receipt).is_ok());
-
-        fs::remove_file(path).unwrap();
+        Ok(())
     }
 
     #[test]

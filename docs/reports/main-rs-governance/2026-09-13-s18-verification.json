@@ -114,7 +114,7 @@
     "schema": "agent_bridge.instinct_cli_parity.v1",
     "baseline_sha256": "f2244fd24968dacf16ac6893fec9776e768052d0b447804402ba178482b0e739",
     "candidate_sha256": "7f823d4921b05c8a703a0b4c7c8c0c3a62d51336c6f47bd007397eabca9225d9",
-    "script_sha256": "822248e7176be5136ca87c7aa3fefa8620625a0f4d87bf58715d1b2673a1e2e1",
+    "script_sha256": "4f0662118603cf964dd1d4683d0c3873eb0bde53db0c61b015c9997488cf1109",
     "binaries_unchanged_during_comparison": true,
     "script_unchanged_during_comparison": true,
     "passed": 79,

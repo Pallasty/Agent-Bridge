@@ -18,7 +18,7 @@ const MAX_IDENTIFIER_LEN: usize = 128;
 const MAX_ACTION_KIND_LEN: usize = 96;
 const MAX_EVIDENCE_DIGESTS: usize = 8;
 const MAX_MEMORY_LINK_DIGESTS: usize = 16;
-const MAX_OBSERVATION_AGE_MS: u64 = 60_000;
+pub(crate) const MAX_OBSERVATION_AGE_MS: u64 = 60_000;
 const MAX_OPERATION_DURATION_MS: u64 = 3_600_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -684,7 +684,7 @@ fn validate_digest_list(
     }
 }
 
-fn valid_identifier(value: &str) -> bool {
+pub(crate) fn valid_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_IDENTIFIER_LEN
         && value

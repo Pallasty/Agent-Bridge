@@ -445,6 +445,31 @@ pub enum BodyOperationReceiptWriteStatus {
     Conflict,
 }
 
+/// Local metadata for one optional, guarded Android package read. These
+/// markers suppress repeated I/O. They are never reusable verification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InstallProbeResult {
+    Matched,
+    Unmet,
+    Unresolved,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InstallProbeState {
+    Available,
+    Acquired,
+    InFlightOrInterrupted,
+    OtherRequest,
+    Recorded(InstallProbeResult),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum InstallProbeAction {
+    Inspect,
+    Claim { expires_at_ms: i64 },
+    Finish(InstallProbeResult),
+}
+
 /// Max rows retained in `mcp_tool_errors` after each insert (oldest pruned).
 pub const MCP_TOOL_ERROR_RING_CAP: u32 = 100;
 
@@ -3732,6 +3757,17 @@ pub trait StateStore: Send + Sync {
         Err(ab_core::Error::Backend(
             "agent task outcome ledger is not supported by this store".into(),
         ))
+    }
+
+    /// One node-local fence per (project, operation). Only the winner of a
+    /// Claim can see Acquired. Never fall back to process-local state.
+    async fn install_probe(
+        &self,
+        _operation_sha256: &str,
+        _request_sha256: &str,
+        _action: InstallProbeAction,
+    ) -> Result<InstallProbeState> {
+        Err(ab_core::Error::Backend("install probe unavailable".into()))
     }
 
     /// Atomically admit one immutable body-operation receipt. The operation

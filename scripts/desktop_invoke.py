@@ -74,23 +74,29 @@ def build_summary(element, app_name: str | None, app_pid: int | None,
             f"(pid {app_pid}) on the REAL desktop")
 
 
-def pid_is_descendant(pid: int, ancestor: int) -> bool:
-    """True if `ancestor` appears on pid's PPID chain (or equals pid)."""
+def _pid_scope(pid: int, ancestor: int) -> bool | None:
+    """Distinguish an unrelated app from an unreadable process ancestry."""
     if pid == ancestor:
         return True
     cur = pid
     for _ in range(64):
         try:
             with open(f"/proc/{cur}/stat", encoding="utf-8") as f:
-                ppid = int(f.read().split()[3])
+                # comm is parenthesized and can contain spaces and parentheses.
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
         except (OSError, ValueError, IndexError):
-            return False
+            return None
         if ppid <= 1:
             return False
         if ppid == ancestor:
             return True
         cur = ppid
-    return False
+    return None
+
+
+def pid_is_descendant(pid: int, ancestor: int) -> bool:
+    """True only for a positively established parent relationship."""
+    return _pid_scope(pid, ancestor) is True
 
 
 def find_element(app_match, role_match, name_match, nth, *, cage_pid=None,
@@ -127,23 +133,21 @@ def find_element(app_match, role_match, name_match, nth, *, cage_pid=None,
             stop_reason = "time_budget"
         return stop_reason is not None
 
-    def walk(node, app_name, app_pid, depth):
-        nonlocal visited, matched, found
-        if node is None or exhausted(depth):
+    def walk(node: Any, app_name: str, app_pid: int | None, depth: int) -> bool:
+        nonlocal visited, matched, found, stop_reason
+        if exhausted(depth):
             return True
         visited += 1
         try:
             role = node.getRoleName()
             name = node.name or ""
+            is_app = node.getRole() == pyatspi.ROLE_APPLICATION
         except Exception:
-            return False
+            stop_reason = "unreadable_node"
+            return True
         ok_role = (not role_match) or (role_match.lower() in role.lower())
         ok_name = (not name_match) or (name_match.lower() in name.lower())
-        in_scope = cage_pid is None or (
-            app_pid is not None and pid_is_descendant(app_pid, cage_pid)
-        )
-        if ok_role and ok_name and in_scope \
-                and node.getRole() != pyatspi.ROLE_APPLICATION:
+        if ok_role and ok_name and not is_app:
             if matched == nth:
                 found = (node, app_name, app_pid)
                 return True
@@ -151,7 +155,10 @@ def find_element(app_match, role_match, name_match, nth, *, cage_pid=None,
         try:
             child_count = node.childCount
         except Exception:
-            child_count = 0
+            child_count = None
+        if not isinstance(child_count, int) or child_count < 0:
+            stop_reason = "unreadable_children"
+            return True
         for j in range(child_count):
             if exhausted(depth):
                 return True
@@ -159,25 +166,40 @@ def find_element(app_match, role_match, name_match, nth, *, cage_pid=None,
                 c = node.getChildAtIndex(j)
             except Exception:
                 c = None
-            if c is not None and walk(c, app_name, app_pid, depth + 1):
+            if c is None:
+                stop_reason = "unreadable_child"
+                return True
+            if walk(c, app_name, app_pid, depth + 1):
                 return True
         return False
 
     desktop = pyatspi.Registry.getDesktop(0)
-    for i in range(desktop.childCount):
+    app_count = desktop.childCount
+    if not isinstance(app_count, int) or app_count < 0:
+        stop_reason = "unreadable_registry"
+        app_count = 0
+    for i in range(app_count):
+        if exhausted(0):
+            break
         try:
             app = desktop.getChildAtIndex(i)
+            app_name = app.name or ""
         except Exception:
-            app = None
-        if app is None:
-            continue
-        app_name = app.name or ""
+            stop_reason = "unreadable_application"
+            break
         if app_match and app_match.lower() not in app_name.lower():
             continue
         try:
             app_pid = app.get_process_id()
         except Exception:
             app_pid = None
+        if cage_pid is not None:
+            in_scope = _pid_scope(app_pid, cage_pid) if app_pid else None
+            if in_scope is None:
+                stop_reason = "scope_unavailable"
+                break
+            if not in_scope:
+                continue
         if walk(app, app_name, app_pid, 0):
             break
 
@@ -374,6 +396,7 @@ def main() -> int:
         while True:
             element, app_name, app_pid, coverage = find_element(
                 args.app, args.role, args.name, args.nth,
+                cage_pid=args.cage_pid,
                 search_budget=args.search_budget, max_nodes=args.search_max_nodes,
                 max_depth=args.search_max_depth)
             if element is not None or not coverage["complete"] or time.time() >= deadline:
@@ -387,7 +410,7 @@ def main() -> int:
     if element is None and not coverage["complete"]:
         record.update(allowed=False, rc=4, error={
             "code": "search_incomplete",
-            "message": "AT-SPI search budget exhausted before target absence was established",
+            "message": "AT-SPI search did not establish target absence",
         })
         audit(record); print(json.dumps(record, ensure_ascii=False)); return 4
     if element is None:
@@ -401,7 +424,7 @@ def main() -> int:
     record["found"] = {"app": app_name, "app_pid": app_pid, "isolated": isolated}
     # Before-fingerprint: the target resolved (so it was present), plus the focus before we
     # act. Pass these to desktop_verify (before_present / before_focus) and a miss splits
-    # into unchanged (retry) vs diverged (replan) — no separate before-snapshot needed.
+    # into unchanged (recheck) vs diverged (refresh target).
     record["before"] = {"focus": _current_focus(), "target_present": True}
 
     # Host-confirm path C: host target + --use-grant → execute IF a human-minted grant

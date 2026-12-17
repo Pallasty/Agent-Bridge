@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    AttentionDecision, AuthorityDecision, AuthorityDecisionStatus, IntentId, ObservationEnvelope,
-    ProjectionPlan, ATTENTION_DECISION_SCHEMA_V0, OBSERVATION_SCHEMA_V0,
+    AttentionDecision, AuthorityDecision, AuthorityDecisionStatus, EffectExpectation, IntentId,
+    ObservationEnvelope, ProjectionPlan, ATTENTION_DECISION_SCHEMA_V0, OBSERVATION_SCHEMA_V0,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -16,6 +16,8 @@ pub struct ProjectionRequest {
     pub intent_id: IntentId,
     pub operation: String,
     pub arguments: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_after: Option<EffectExpectation>,
     pub precondition: ObservationEnvelope,
     pub reversible: bool,
 }
@@ -31,6 +33,7 @@ pub enum ProjectionPlanViolation {
     WorldRevisionMismatch { attention: u64, precondition: u64 },
     UnsupportedPreconditionSchema(String),
     EmptyOperation,
+    InvalidEffectExpectation,
 }
 
 /// Compile a human-confirmed, re-observation-bound projection plan.
@@ -81,6 +84,13 @@ pub fn plan_owner_confirmed_projection(
     if operation.is_empty() {
         violations.push(ProjectionPlanViolation::EmptyOperation);
     }
+    if request
+        .expected_after
+        .as_ref()
+        .is_some_and(|expected| !expected.bound_to(&request.arguments))
+    {
+        violations.push(ProjectionPlanViolation::InvalidEffectExpectation);
+    }
     if !violations.is_empty() {
         return Err(violations);
     }
@@ -96,6 +106,7 @@ pub fn plan_owner_confirmed_projection(
         authority_decision_id: authority.decision_id.clone(),
         operation: operation.into(),
         arguments: request.arguments,
+        expected_after: request.expected_after,
         precondition: request.precondition,
         reversible: request.reversible,
         re_observation_required: true,
@@ -169,6 +180,7 @@ mod tests {
             intent_id: IntentId::from_raw("intent-1"),
             operation: "terminal_write".into(),
             arguments: json!({"keys": "echo ready"}),
+            expected_after: None,
             precondition: ObservationEnvelope {
                 schema: OBSERVATION_SCHEMA_V0.into(),
                 body_id: BodyId::from_raw("body-a"),
@@ -190,6 +202,22 @@ mod tests {
         assert_eq!(plan.operation, "terminal_write");
         assert_eq!(plan.authority_decision_id, "authority-1");
         assert!(plan.re_observation_required);
+    }
+
+    #[test]
+    fn projection_rejects_predicate_bound_to_another_target() {
+        let mut request = request();
+        request.arguments = json!({"terminal":"one"});
+        request.expected_after = Some(EffectExpectation {
+            source: "terminal_read".into(),
+            target: [("terminal".into(), json!("two"))].into(),
+            required: [("text".into(), json!("ready"))].into(),
+            max_age_ms: 500,
+        });
+        assert!(matches!(
+            plan_owner_confirmed_projection(&attention(), &authority(true), request),
+            Err(errors) if errors.contains(&ProjectionPlanViolation::InvalidEffectExpectation)
+        ));
     }
 
     #[test]

@@ -19,6 +19,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from cli_fixture_paths import fixture_directory
 
 
 COMMANDS = ["candidates", "review-packet", "review-decision", "memory-preflight",
@@ -297,9 +298,11 @@ def main():
     binaries = [args.baseline.resolve(), args.candidate.resolve()]
     binary_hashes_before = [digest(binary.read_bytes()) for binary in binaries]
     script_hash_before = digest(Path(__file__).read_bytes())
+    helper = Path(__file__).with_name('cli_fixture_paths.py')
+    helper_hash_before = digest(helper.read_bytes())
     args.output.parent.mkdir(parents=True, exist_ok=True)
     records = []
-    with tempfile.TemporaryDirectory(prefix="instinct-parity-", dir=args.output.parent) as temp:
+    with fixture_directory(prefix="instinct-parity-") as temp:
         root = Path(temp).resolve()
         for case in cases(root):
             record = {"case": case["name"], "argv": ["agent-bridge", *case["args"]],
@@ -319,11 +322,13 @@ def main():
                 print(case["name"], "FAIL", record.get("error", record.get("component_equal")))
     binary_hashes_after = [digest(binary.read_bytes()) for binary in binaries]
     stable_binaries = binary_hashes_before == binary_hashes_after
-    stable_script = script_hash_before == digest(Path(__file__).read_bytes())
+    stable_script = (script_hash_before == digest(Path(__file__).read_bytes()) and
+                     helper_hash_before == digest(helper.read_bytes()))
     report = {"schema": "agent_bridge.instinct_cli_parity.v1",
               "baseline_sha256": binary_hashes_before[0],
               "candidate_sha256": binary_hashes_before[1],
               "script_sha256": script_hash_before,
+              "path_helper_sha256": helper_hash_before,
               "binaries_unchanged_during_comparison": stable_binaries,
               "script_unchanged_during_comparison": stable_script,
               "passed": sum(record["equal"] for record in records), "total": len(records),

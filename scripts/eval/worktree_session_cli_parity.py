@@ -18,6 +18,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from cli_fixture_paths import fixture_directory
 
 
 # The fixture interpreter must not add Apple Python caches to the observed
@@ -340,11 +341,11 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     binaries = [args.baseline.resolve(), args.candidate.resolve()]
-    guarded_files = [*binaries, Path(__file__)]
+    guarded_files = [*binaries, Path(__file__), Path(__file__).with_name('cli_fixture_paths.py')]
     hashes_before = [digest(path.read_bytes()) for path in guarded_files]
     args.output.parent.mkdir(parents=True, exist_ok=True)
     records = []
-    with tempfile.TemporaryDirectory(prefix="worktree-session-parity-", dir=args.output.parent) as temp:
+    with fixture_directory(prefix="worktree-session-parity-") as temp:
         root = Path(temp).resolve()
         for case in cases(root):
             record = {"case": case["name"], "backend": case["backend"], "argv": ["agent-bridge", *case["args"]],
@@ -364,6 +365,7 @@ def main():
     report = {"schema": "agent_bridge.worktree_session_cli_parity.v1",
               "baseline_sha256": hashes_before[0], "candidate_sha256": hashes_before[1],
               "script_sha256": hashes_before[2], "inputs_unchanged_during_comparison": hashes_before == hashes_after,
+              "path_helper_sha256": hashes_before[3],
               "passed": sum(record["equal"] for record in records), "total": len(records),
               "scope": "CLI bytes; only validated new slug normalized; fake Git argv/effects and real Git refs/worktrees/contents",
               "excluded": ["real user repositories/configuration/hooks", "Git index/database byte equivalence",

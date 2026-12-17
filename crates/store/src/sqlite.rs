@@ -40,6 +40,7 @@ type ProposalReviewObservationRow = (String, String, String, i64, String, String
 
 #[cfg(feature = "episode-observation-slice-b")]
 mod episode_observation_slice_b;
+mod install_probe;
 mod temporal_evidence;
 #[cfg(feature = "temporal-evidence-s4-synthetic")]
 pub use temporal_evidence::{
@@ -3101,6 +3102,8 @@ impl SqliteStore {
             c.execute_batch(SCHEMA_AGENT_WORLD_CAPTURE)?;
             c.execute_batch(SCHEMA_AGENT_TASK_OUTCOMES)?;
             c.execute_batch(SCHEMA_BODY_OPERATION_RECEIPTS)?;
+            // install_probes is created on the first guarded package read so
+            // unrelated CLI opens keep the prior table set.
             #[cfg(feature = "r9-workload-receipts")]
             c.execute_batch(SCHEMA_WORKLOAD_RECEIPT_COMMITS)?;
             verify_ledger_table_shape(
@@ -9880,6 +9883,15 @@ impl StateStore for SqliteStore {
             .map_err(|error| Error::Backend(format!("load_agent_task_outcome: {error}")))
     }
 
+    async fn install_probe(
+        &self,
+        operation_sha256: &str,
+        request_sha256: &str,
+        action: crate::InstallProbeAction,
+    ) -> Result<crate::InstallProbeState> {
+        install_probe::apply(&self.conn, operation_sha256, request_sha256, action).await
+    }
+
     async fn record_body_operation_receipt(
         &self,
         record: crate::BodyOperationReceiptRecord,
@@ -10422,9 +10434,13 @@ impl StateStore for SqliteStore {
         // Pre-compute overlap tokens for contradiction detection (outside closure).
         let new_tokens = overlap_tokens(&content);
         let kind_clone = kind.clone();
-        // Source-admission rows are independent audit facts keyed by source.
-        // Similar review templates must coexist rather than retire each other.
-        let auto_supersede_enabled = kind_clone != "skill_source_admission";
+        // Source admissions and working slots have independent identities.
+        // Shared templates cannot retire other keys. Same-key updates and
+        // explicit supersession still go through the normal write path.
+        let auto_supersede_enabled = !matches!(
+            kind_clone.as_str(),
+            "skill_source_admission" | "work_memory"
+        );
         // Caller-supplied `dedupe:<id>` tags collapse near-duplicate writes
         // to a single active row (Phase 2 #2). E.g. P5 dream replay sets
         // `dedupe:cluster:<hash>` so different LLMs summarizing the same
@@ -27547,6 +27563,29 @@ mod tests {
             .expect_err("missing thread");
         assert!(format!("{err}").contains("not found"));
 
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn work_memory_template_overlap_keeps_other_slots_live() {
+        let (dir, store) = fresh_store("work-slot-coexist").await;
+        let mut row = make_memrec(
+            "slot-a",
+            "Resume project checks with the current version and the same validation report",
+        );
+        row.kind = "work_memory".to_string();
+        row.scope = Some("project:/offline/project".to_string());
+        store.memory_save(&row).await.expect("save slot a");
+        row.key = "slot-b".to_string();
+        store.memory_save(&row).await.expect("save slot b");
+        row.content.push_str(" after restart");
+        store.memory_save(&row).await.expect("update slot b");
+        for key in ["slot-a", "slot-b"] {
+            let saved = store.memory_get(key).await.expect("get").expect("slot");
+            assert_eq!(saved.status, "active", "{key}");
+            assert!(saved.superseded_by.is_none());
+            assert_eq!(saved.content.ends_with(" after restart"), key == "slot-b");
+        }
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 

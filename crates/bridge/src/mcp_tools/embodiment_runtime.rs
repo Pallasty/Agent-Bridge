@@ -101,7 +101,7 @@ impl McpTool for EmbodimentProjectionPreviewTool {
                     },
                     "request": {
                         "type": "object",
-                        "description": "ProjectionRequest containing intent, allowlisted operation, arguments, precondition, and reversibility."
+                        "description": "ProjectionRequest with intent, allowlisted operation, arguments, precondition and reversibility. To verify later, bind expected_after {source, target, required, max_age_ms} before dispatch. Preview never executes."
                     }
                 }
             }),

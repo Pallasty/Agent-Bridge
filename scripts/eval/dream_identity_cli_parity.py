@@ -17,7 +17,7 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
-from cli_fixture_paths import database_path
+from cli_fixture_paths import database_path, fixture_directory, fixture_metadata
 import time
 
 
@@ -61,6 +61,39 @@ def invoke(binary, root, env, argv):
     run = subprocess.run(["agent-bridge", *argv], executable=str(binary), cwd=root,
                          env=env, capture_output=True, timeout=30)
     return run, start, time.time()
+
+
+def initialize_baseline(binary, root, env, output):
+    """Persist initialization bytes before the existing strict assertion."""
+    argv = ['dream', 'identity', '--days', '1', '--json']
+    receipt_dir = Path(tempfile.mkdtemp(prefix=output.stem + '-initialization-', dir=output.parent))
+    receipt = {'schema': 'agent_bridge.cli_initialization.v1',
+               'binary': str(binary), 'binary_sha256': digest(binary.read_bytes()),
+               'argv': ['agent-bridge', *argv], 'fixture': fixture_metadata(root),
+               'started_at_unix': time.time(), 'exit_code': None, 'timed_out': False}
+    stdout, stderr = b'', b''
+    try:
+        run, start, end = invoke(binary, root, env, argv)
+        stdout, stderr = run.stdout, run.stderr
+        receipt.update(exit_code=run.returncode, started_at_unix=start, finished_at_unix=end)
+    except subprocess.TimeoutExpired as error:
+        stdout, stderr = error.stdout or b'', error.stderr or b''
+        receipt.update(timed_out=True, output_complete=False)
+        raise
+    except OSError as error:
+        receipt.update(launch_error=str(error), output_complete=False)
+        raise
+    finally:
+        receipt.setdefault('finished_at_unix', time.time())
+        receipt.setdefault('output_complete', True)
+        for name, data in [('stdout', stdout), ('stderr', stderr)]:
+            path = receipt_dir / (name + '.bin')
+            path.write_bytes(data)
+            receipt[name] = {'path': path.name, 'bytes': len(data), 'sha256': digest(data)}
+        (receipt_dir / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
+        print(f'CLI initialization receipt: {receipt_dir}', flush=True)
+    require(run.returncode == 0 and not run.stderr, 'baseline empty database initialization failed')
+    return run, start, end
 
 
 def business(db):
@@ -250,13 +283,12 @@ def main():
     hashes_before = [digest(path.read_bytes()) for path in guarded]
     args.output.parent.mkdir(parents=True, exist_ok=True)
     records = []
-    with tempfile.TemporaryDirectory(prefix="dream-identity-parity-", dir=args.output.parent) as temp:
+    with fixture_directory(prefix="dream-identity-parity-") as temp:
         temp = Path(temp).resolve()
         root = temp / "fixture"
         root.mkdir(mode=0o700)
         env, db = setup(root)
-        run, start, end = invoke(binaries[0], root, env, ["dream", "identity", "--days", "1", "--json"])
-        require(run.returncode == 0 and not run.stderr, "baseline empty database initialization failed")
+        run, start, end = initialize_baseline(binaries[0], root, env, args.output)
         normalize_json(run.stdout, 1, "empty", start, end)
         require(all(not rows for rows in business(db).values()), "fresh database contains business rows")
         template = temp / "empty-template.db"

@@ -383,7 +383,7 @@ def main() -> int:
     }
     # Before-fingerprint: the focus before we act (coordinate actions have no AT-SPI
     # target, so target_present is N/A). desktop_verify(before_focus=...) splits a
-    # focus_is miss into unchanged (retry) vs diverged (replan).
+    # focus_is miss into unchanged (recheck) vs diverged (refresh target).
     record["before"] = {"focus": _current_focus()}
     if not allowed:
         record["result"] = "blocked"
